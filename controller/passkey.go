@@ -417,7 +417,7 @@ func PasskeyLoginFinish(c *gin.Context) {
 	}
 
 	c.Set("login_verification_method", service.VerificationMethodPasskey)
-	setupLoginAtAuthVersion(modelUser, modelUser.AuthVersion, c)
+	setupLoginAtAuthVersion(modelUser, modelUser.AuthVersion, model.ModelOAuthIdentity{}, c)
 }
 
 func AdminResetPasskey(c *gin.Context) {

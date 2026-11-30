@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -34,14 +35,33 @@ func (input *tokenAutoGroupsInput) UnmarshalJSON(data []byte) error {
 
 type tokenRequest struct {
 	model.Token
-	AutoGroups tokenAutoGroupsInput `json:"auto_groups"`
+	Name        *string              `json:"name"`
+	Key         *string              `json:"key"`
+	Status      *int                 `json:"status"`
+	ExpiredTime *int64               `json:"expired_time"`
+	AutoGroups  tokenAutoGroupsInput `json:"auto_groups"`
 	// 指针区分“未传”和显式 false：新建时未传即开启，更新时未传则保留原值。
 	AllowUserQuotaQuery *bool `json:"allow_user_quota_query"`
 }
 
+func (request tokenRequest) token() model.Token {
+	token := request.Token
+	if request.Name != nil {
+		token.Name = *request.Name
+	}
+	if request.Status != nil {
+		token.Status = *request.Status
+	}
+	if request.ExpiredTime != nil {
+		token.ExpiredTime = *request.ExpiredTime
+	}
+	return token
+}
+
 type tokenResponse struct {
 	*model.Token
-	AutoGroups []string `json:"auto_groups"`
+	IsSystemOAuth bool     `json:"is_system_oauth"`
+	AutoGroups    []string `json:"auto_groups"`
 }
 
 func maxTokenQuota() int {
@@ -68,7 +88,7 @@ func buildMaskedTokenResponse(token *model.Token) *tokenResponse {
 	if len(autoGroups) == 0 {
 		autoGroups = nil
 	}
-	return &tokenResponse{Token: &maskedToken, AutoGroups: autoGroups}
+	return &tokenResponse{Token: &maskedToken, AutoGroups: autoGroups, IsSystemOAuth: token.IsSystemOAuth()}
 }
 
 func buildMaskedTokenResponses(tokens []*model.Token) []*tokenResponse {
@@ -199,6 +219,10 @@ func GetTokenKey(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if token.IsSystemOAuth() {
+		common.ApiErrorStatus(c, http.StatusForbidden, model.ErrSystemOAuthTokenProtected)
+		return
+	}
 	params := tokenAuditParams(c)
 	params["id"], params["name"] = token.Id, token.Name
 	common.SetContextKey(c, constant.ContextKeyTokenAuditSucceeded, true)
@@ -229,30 +253,34 @@ func GetTokenStatus(c *gin.Context) {
 }
 
 func GetTokenUsage(c *gin.Context) {
-	authHeader := c.GetHeader("Authorization")
-	if authHeader == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"success": false,
-			"message": "No Authorization header",
-		})
-		return
-	}
+	token, oauth := service.ModelOAuthContextToken(c)
+	if !oauth {
+		authHeader := c.GetHeader("Authorization")
+		if authHeader == "" {
+			c.JSON(http.StatusUnauthorized, gin.H{
+				"success": false,
+				"message": "No Authorization header",
+			})
+			return
+		}
 
-	parts := strings.Split(authHeader, " ")
-	if len(parts) != 2 || strings.ToLower(parts[0]) != "bearer" {
-		c.JSON(http.StatusUnauthorized, gin.H{
-			"success": false,
-			"message": "Invalid Bearer token",
-		})
-		return
-	}
-	tokenKey := parts[1]
+		parts := strings.Split(authHeader, " ")
+		if len(parts) != 2 || strings.ToLower(parts[0]) != "bearer" {
+			c.JSON(http.StatusUnauthorized, gin.H{
+				"success": false,
+				"message": "Invalid Bearer token",
+			})
+			return
+		}
+		tokenKey := parts[1]
 
-	token, err := model.GetTokenByKey(strings.TrimPrefix(tokenKey, "sk-"), false)
-	if err != nil {
-		common.SysError(common.LogText("failed to get token by key: %s", err.Error()))
-		common.ApiErrorI18n(c, i18n.MsgTokenGetInfoFailed)
-		return
+		var err error
+		token, err = model.GetTokenByKey(strings.TrimPrefix(tokenKey, "sk-"), false)
+		if err != nil {
+			common.SysError(common.LogText("failed to get token by key: %s", err.Error()))
+			common.ApiErrorI18n(c, i18n.MsgTokenGetInfoFailed)
+			return
+		}
 	}
 
 	expiredAt := token.ExpiredTime
@@ -303,7 +331,7 @@ func AddToken(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	token := request.Token
+	token := request.token()
 	if len(token.Name) > 50 {
 		common.ApiErrorT(c, "Token name is too long")
 		return
@@ -324,7 +352,7 @@ func AddToken(c *gin.Context) {
 	}
 	// 检查用户令牌数量是否已达上限
 	maxTokens := operation_setting.GetMaxUserTokens()
-	count, err := model.CountUserTokens(c.GetInt("id"))
+	count, err := model.CountUserManagedTokens(c.GetInt("id"))
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -388,6 +416,10 @@ func DeleteToken(c *gin.Context) {
 	params := tokenAuditParams(c)
 	params["id"], params["name"] = token.Id, token.Name
 	err = token.Delete()
+	if errors.Is(err, model.ErrSystemOAuthTokenProtected) {
+		common.ApiErrorStatus(c, http.StatusForbidden, err)
+		return
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -408,7 +440,7 @@ func UpdateToken(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	token := request.Token
+	token := request.token()
 	params := tokenAuditParams(c)
 	if token.Id > 0 {
 		params["id"] = token.Id
@@ -435,6 +467,15 @@ func UpdateToken(c *gin.Context) {
 	}
 	params["name"] = cleanToken.Name
 	previous := *cleanToken
+	if cleanToken.IsSystemOAuth() && (statusOnly != "" ||
+		request.Name != nil && *request.Name != cleanToken.Name ||
+		request.ExpiredTime != nil && *request.ExpiredTime != cleanToken.ExpiredTime ||
+		request.Status != nil && *request.Status != cleanToken.Status ||
+		request.Key != nil && *request.Key != "") {
+		common.ApiErrorStatus(c, http.StatusForbidden, model.ErrSystemOAuthTokenProtected)
+		return
+	}
+
 	if token.Status == common.TokenStatusEnabled {
 		if cleanToken.Status == common.TokenStatusExpired && cleanToken.ExpiredTime <= common.GetTimestamp() && cleanToken.ExpiredTime != -1 {
 			common.ApiErrorT(c, "Token has expired and cannot be enabled. Please modify the expiration time or set it to never expire")
@@ -449,8 +490,10 @@ func UpdateToken(c *gin.Context) {
 		cleanToken.Status = token.Status
 	} else {
 		// If you add more fields, please also update token.Update()
-		cleanToken.Name = token.Name
-		cleanToken.ExpiredTime = token.ExpiredTime
+		if !cleanToken.IsSystemOAuth() {
+			cleanToken.Name = token.Name
+			cleanToken.ExpiredTime = token.ExpiredTime
+		}
 		cleanToken.RemainQuota = token.RemainQuota
 		cleanToken.UnlimitedQuota = token.UnlimitedQuota
 		cleanToken.ModelLimitsEnabled = token.ModelLimitsEnabled
@@ -528,6 +571,10 @@ func DeleteTokenBatch(c *gin.Context) {
 	}
 	userId := c.GetInt("id")
 	count, err := model.BatchDeleteTokens(tokenBatch.Ids, userId)
+	if errors.Is(err, model.ErrSystemOAuthTokenProtected) {
+		common.ApiErrorStatus(c, http.StatusForbidden, err)
+		return
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -561,6 +608,12 @@ func GetTokenKeysBatch(c *gin.Context) {
 	if err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	for _, token := range tokens {
+		if token.IsSystemOAuth() {
+			common.ApiErrorStatus(c, http.StatusForbidden, model.ErrSystemOAuthTokenProtected)
+			return
+		}
 	}
 	keysMap := make(map[int]string)
 	returnedIDs := make([]int, 0, len(tokens))

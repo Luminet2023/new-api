@@ -46,6 +46,16 @@ export type SecurityProofScope =
   | 'admin.user.passkey.reset'
   | 'admin.user.2fa.disable'
   | 'admin.user.binding.clear'
+  | 'admin.model_oauth.update'
+
+export interface ModelOAuthSettings {
+  enabled: boolean
+  issuer: string
+  audience: string
+  jwks_url: string
+  approved_client_ids: string[]
+  revocation_ttl_seconds: number
+}
 
 /** ManageUser actions that change a user's status or role and need step-up. */
 export type AdminUserManageAction = 'disable' | 'enable' | 'promote' | 'demote'
@@ -57,6 +67,10 @@ export type VerificationOperation =
       context: { provider: string; email?: string; code?: string }
     }
   | { scope: 'account.binding.unbind'; context: { provider_id: number } }
+  | {
+      scope: 'admin.model_oauth.update'
+      context: { settings: ModelOAuthSettings; webhook_secret_sha256?: string }
+    }
   | { scope: 'admin.user.create'; context: { role: number } }
   | {
       scope:
@@ -98,6 +112,7 @@ export type VerificationOperation =
         | 'access_token.update'
         | 'access_token.revoke'
         | `admin.user.${string}`
+        | 'admin.model_oauth.update'
       >
       context?: Record<string, never>
     }

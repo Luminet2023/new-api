@@ -101,14 +101,14 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 // ---------------------------------------------------------------------------
 
 // resolveTokenKey 通过 TokenId 运行时获取令牌 Key（用于 Redis 缓存操作）。
-// 如果令牌已被删除或查询失败，返回空字符串。
-func resolveTokenKey(ctx context.Context, tokenId int, taskID string) string {
+// 系统 OAuth 记录没有 Key，但仍按已验证的 token ID 结算。
+func resolveTokenKey(ctx context.Context, tokenId int, taskID string) (string, bool) {
 	token, err := model.GetTokenById(tokenId)
 	if err != nil {
 		logger.LogWarn(ctx, common.LogText("failed to get token key (tokenId=%d, task=%s): %s", tokenId, taskID, err.Error()))
-		return ""
+		return "", false
 	}
-	return token.Key
+	return token.Key, token.Key != "" || token.IsSystemOAuth()
 }
 
 // taskIsSubscription 判断任务是否通过订阅计费。
@@ -133,8 +133,8 @@ func taskAdjustTokenQuota(ctx context.Context, task *model.Task, delta int) {
 	if task.PrivateData.TokenId <= 0 || delta == 0 {
 		return
 	}
-	tokenKey := resolveTokenKey(ctx, task.PrivateData.TokenId, task.TaskID)
-	if tokenKey == "" {
+	tokenKey, found := resolveTokenKey(ctx, task.PrivateData.TokenId, task.TaskID)
+	if !found {
 		return
 	}
 	var err error

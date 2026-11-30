@@ -525,3 +525,23 @@ it('keeps mobile quota readable and opens complete model and IP restrictions by 
   expect(within(details).getByText('192.0.2.1')).toBeVisible()
   expect(within(details).getByText('2001:db8::1')).toBeVisible()
 })
+
+it('shows the system OAuth entry without offering key disclosure or status changes', async () => {
+  const { post, put } = await renderKeysPage(1, {
+    name: 'OAuth',
+    key: '',
+    is_system_oauth: true,
+  })
+  const row = screen.getByRole('row', { name: /OAuth access token/ })
+  expect(within(row).getByText('OAuth access token')).toBeInTheDocument()
+  expect(
+    within(row).getByRole('checkbox', { name: 'Select row' })
+  ).toHaveAttribute('aria-disabled', 'true')
+  expect(within(row).getByRole('button', { name: 'Disable' })).toBeDisabled()
+  expect(within(row).getByRole('button', { name: 'Edit' })).toBeEnabled()
+  expect(
+    within(row).queryByRole('button', { name: 'Open menu' })
+  ).not.toBeInTheDocument()
+  expect(post).not.toHaveBeenCalled()
+  expect(put).not.toHaveBeenCalled()
+})

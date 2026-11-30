@@ -369,6 +369,8 @@ func migrateDB() error {
 		&SubscriptionPreConsumeRecord{},
 		&CustomOAuthProvider{},
 		&UserOAuthBinding{},
+		&ModelOAuthBinding{},
+		&ModelOAuthLocalRevocation{},
 		&PerfMetric{},
 		&SystemInstance{},
 		&SystemTask{},

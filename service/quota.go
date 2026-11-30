@@ -85,6 +85,13 @@ func calculateAudioQuota(info QuotaInfo) (int, *common.QuotaClamp) {
 	return common.QuotaFromDecimalChecked(quota)
 }
 
+func getRelayBillingToken(relayInfo *relaycommon.RelayInfo) (*model.Token, error) {
+	if relayInfo.TokenKey == "" {
+		return model.GetTokenById(relayInfo.TokenId)
+	}
+	return model.GetTokenByKey(strings.TrimPrefix(relayInfo.TokenKey, "sk-"), false)
+}
+
 // PreWssConsumeQuota charges the usage of one Realtime response and returns
 // the quota it charged.
 func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeUsage) (int, error) {
@@ -96,7 +103,7 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 		return 0, err
 	}
 
-	token, err := model.GetTokenByKey(strings.TrimPrefix(relayInfo.TokenKey, "sk-"), false)
+	token, err := getRelayBillingToken(relayInfo)
 	if err != nil {
 		return 0, err
 	}
@@ -419,7 +426,7 @@ func PreConsumeTokenQuota(relayInfo *relaycommon.RelayInfo, quota int) error {
 	}
 	if !reserved {
 		remainQuota := 0
-		if token, tokenErr := model.GetTokenByKey(relayInfo.TokenKey, false); tokenErr == nil && token != nil {
+		if token, tokenErr := getRelayBillingToken(relayInfo); tokenErr == nil && token != nil {
 			remainQuota = token.RemainQuota
 		}
 		return fmt.Errorf("token quota is not enough, token remain quota: %s, need quota: %s", logger.FormatQuota(remainQuota), logger.FormatQuota(quota))

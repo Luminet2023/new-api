@@ -147,8 +147,8 @@ func recordLoginAudit(user *model.User, c *gin.Context) {
 // Only a completed Passkey ceremony may go directly to session issuance. A
 // pending legacy GitHub binding rewrite travels inside the challenge and is
 // written only when the verification completes.
-func setupLogin(user *model.User, migration *service.LegacyGitHubMigration, c *gin.Context) {
-	challenge, err := service.StartLoginVerification(user, loginMethodFromContext(c), migration)
+func setupLogin(user *model.User, completion *service.LoginCompletion, c *gin.Context) {
+	challenge, err := service.StartLoginVerification(user, loginMethodFromContext(c), completion)
 	if err != nil {
 		writeSecurityOperationError(c, err)
 		return
@@ -158,10 +158,14 @@ func setupLogin(user *model.User, migration *service.LegacyGitHubMigration, c *g
 		common.ApiSuccess(c, challenge)
 		return
 	}
-	setupLoginAtAuthVersion(user, user.AuthVersion, c)
+	var identity model.ModelOAuthIdentity
+	if completion != nil {
+		identity = completion.ModelOAuth
+	}
+	setupLoginAtAuthVersion(user, user.AuthVersion, identity, c)
 }
 
-func setupLoginAtAuthVersion(user *model.User, expectedAuthVersion int64, c *gin.Context) {
+func setupLoginAtAuthVersion(user *model.User, expectedAuthVersion int64, modelIdentity model.ModelOAuthIdentity, c *gin.Context) {
 	if user == nil || user.Id <= 0 || user.Status != common.UserStatusEnabled {
 		common.ApiErrorT(c, "User has been banned")
 		return
@@ -179,6 +183,7 @@ func setupLoginAtAuthVersion(user *model.User, expectedAuthVersion int64, c *gin
 			loginMethodFromContext(c),
 			c.ClientIP(),
 			c.Request.UserAgent(),
+			modelIdentity,
 		)
 	} else {
 		bundle, err = service.CreateLoginSession(

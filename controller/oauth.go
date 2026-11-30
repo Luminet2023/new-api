@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/oauth"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
 )
@@ -271,8 +272,26 @@ func HandleOAuth(c *gin.Context) {
 		handleOAuthError(c, err)
 		return
 	}
+	var modelIdentity model.ModelOAuthIdentity
+	if pendingFlow.Intent == model.AuthFlowIntentLogin || pendingFlow.Intent == model.AuthFlowIntentBind {
+		var clientID string
+		var providerID int
+		switch provider := provider.(type) {
+		case *oauth.OIDCProvider:
+			clientID = system_setting.GetOIDCSettings().ClientId
+		case *oauth.GenericOAuthProvider:
+			clientID, providerID = provider.GetClientID(), provider.GetProviderId()
+		}
+		if clientID != "" {
+			modelIdentity, err = service.VerifyModelOAuthBinding(c.Request.Context(), token.AccessToken, oauthUser.ProviderUserID, clientID, providerID)
+			if err != nil {
+				common.SysLog("Could not confirm issuer for OAuth model access")
+			}
+		}
+	}
+
 	if pendingFlow.Intent == model.AuthFlowIntentBind {
-		bindSucceeded, notificationFailed = handleOAuthBind(c, providerName, provider, oauthUser, pendingFlow, state, consumeMatch)
+		bindSucceeded, notificationFailed = handleOAuthBind(c, providerName, provider, oauthUser, pendingFlow, state, consumeMatch, modelIdentity)
 		return
 	}
 	flow, err := model.ConsumeAuthFlow(state, consumeMatch)
@@ -283,7 +302,7 @@ func HandleOAuth(c *gin.Context) {
 
 	switch flow.Intent {
 	case model.AuthFlowIntentLogin:
-		handleOAuthLogin(c, provider, oauthUser, token, flow)
+		handleOAuthLogin(c, provider, oauthUser, token, flow, modelIdentity)
 	case model.AuthFlowIntentVerify:
 		handleOAuthVerification(c, providerName, oauthUser, flow)
 	}
@@ -305,7 +324,7 @@ func handleOAuthVerification(c *gin.Context, provider string, oauthUser *oauth.O
 	common.ApiSuccess(c, proof)
 }
 
-func handleOAuthLogin(c *gin.Context, provider oauth.Provider, oauthUser *oauth.OAuthUser, token *oauth.OAuthToken, flow *model.AuthFlow) {
+func handleOAuthLogin(c *gin.Context, provider oauth.Provider, oauthUser *oauth.OAuthUser, token *oauth.OAuthToken, flow *model.AuthFlow, modelIdentity model.ModelOAuthIdentity) {
 	// 7. Find or create user
 	var payload oauthFlowPayload
 	if err := common.UnmarshalJsonStr(flow.Payload, &payload); err != nil {
@@ -340,11 +359,11 @@ func handleOAuthLogin(c *gin.Context, provider oauth.Provider, oauthUser *oauth.
 	}
 
 	// 9. Setup login
-	setupLogin(user, migration, c)
+	setupLogin(user, &service.LoginCompletion{LegacyGitHub: migration, ModelOAuth: modelIdentity}, c)
 }
 
 // handleOAuthBind handles binding OAuth account to existing user
-func handleOAuthBind(c *gin.Context, providerName string, provider oauth.Provider, oauthUser *oauth.OAuthUser, flow *model.AuthFlow, state string, match model.AuthFlowMatch) (bool, bool) {
+func handleOAuthBind(c *gin.Context, providerName string, provider oauth.Provider, oauthUser *oauth.OAuthUser, flow *model.AuthFlow, state string, match model.AuthFlowMatch, modelIdentity model.ModelOAuthIdentity) (bool, bool) {
 	identity, ok := middleware.GetSessionAuthIdentity(c)
 	if !ok {
 		writeSecurityOperationError(c, service.ErrAuthTokenInvalid)
@@ -370,18 +389,38 @@ func handleOAuthBind(c *gin.Context, providerName string, provider oauth.Provide
 		common.ApiErrorT(c, "This {{provider}} account has already been bound", providerParams(provider.GetName()))
 		return false, false
 	}
+	var publishRevocations func()
 	_, err = model.ConsumeAuthFlowWithAction(state, match, func(tx *gorm.DB, _ *model.AuthFlow) error {
 		if providerName == "telegram" {
 			return model.BindTelegramForSessionWithTx(tx, identity, oauthUser.ProviderUserID)
 		}
+		var providerID int
 		if custom, ok := provider.(*oauth.GenericOAuthProvider); ok {
-			return model.UpdateUserOAuthBindingForSessionWithTx(tx, identity, custom.GetProviderId(), oauthUser.ProviderUserID)
+			providerID = custom.GetProviderId()
+			if err := model.UpdateUserOAuthBindingForSessionWithTx(tx, identity, providerID, oauthUser.ProviderUserID); err != nil {
+				return err
+			}
+		} else if err := model.UpdateUserBindColumnForSessionWithTx(tx, identity, provider.ProviderUserIDColumn(), oauthUser.ProviderUserID); err != nil {
+			return err
 		}
-		return model.UpdateUserBindColumnForSessionWithTx(tx, identity, provider.ProviderUserIDColumn(), oauthUser.ProviderUserID)
+		if providerID > 0 || providerName == "oidc" {
+			var err error
+			publishRevocations, err = model.RevokeReplacedModelOAuthBindingWithTx(tx, identity.UserID, providerID, modelIdentity)
+			if err != nil {
+				return err
+			}
+		}
+		if modelIdentity.Issuer != "" {
+			return model.ConfirmModelOAuthBindingWithTx(tx, identity.UserID, modelIdentity)
+		}
+		return nil
 	})
 	if err != nil {
 		writeSecurityOperationError(c, err)
 		return false, false
+	}
+	if publishRevocations != nil {
+		publishRevocations()
 	}
 	user, err := model.GetUserById(identity.UserID, false)
 	if err != nil {

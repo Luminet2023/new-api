@@ -458,29 +458,37 @@ func TokenOrUserAuth() func(c *gin.Context) {
 // 仍然检查令牌 IP 白名单和用户是否被封禁。
 func TokenAuthReadOnly() func(c *gin.Context) {
 	return func(c *gin.Context) {
-		key := c.Request.Header.Get("Authorization")
-		if key == "" {
-			common.ApiErrorStatus(c, http.StatusUnauthorized, errors.New(common.TranslateMessage(c, i18n.MsgTokenNotProvided)))
-			c.Abort()
+		token, oauth := tryModelOAuth(c, service.ModelOAuthReadScope, false)
+		if oauth && token == nil {
 			return
 		}
-		if strings.HasPrefix(key, "Bearer ") || strings.HasPrefix(key, "bearer ") {
-			key = strings.TrimSpace(key[7:])
-		}
-		key = strings.TrimPrefix(key, "sk-")
-		parts := strings.Split(key, "-")
-		key = parts[0]
-
-		token, err := model.GetTokenByKey(key, false)
-		if err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				common.ApiErrorStatus(c, http.StatusUnauthorized, errors.New(common.TranslateMessage(c, i18n.MsgTokenInvalid)))
-			} else {
-				common.SysLog(common.LogText("TokenAuthReadOnly GetTokenByKey database error: %s", err.Error()))
-				common.ApiErrorStatus(c, http.StatusInternalServerError, errors.New(common.TranslateMessage(c, i18n.MsgDatabaseError)))
+		var err error
+		if !oauth {
+			key := c.Request.Header.Get("Authorization")
+			if key == "" {
+				common.ApiErrorStatus(c, http.StatusUnauthorized, errors.New(common.TranslateMessage(c, i18n.MsgTokenNotProvided)))
+				c.Abort()
+				return
 			}
-			c.Abort()
-			return
+			if strings.HasPrefix(key, "Bearer ") || strings.HasPrefix(key, "bearer ") {
+				key = strings.TrimSpace(key[7:])
+			}
+			key = strings.TrimPrefix(key, "sk-")
+			parts := strings.Split(key, "-")
+			key = parts[0]
+
+			token, err = model.GetTokenByKey(key, false)
+			if err != nil {
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+					common.ApiErrorStatus(c, http.StatusUnauthorized, errors.New(common.TranslateMessage(c, i18n.MsgTokenInvalid)))
+				} else {
+					common.SysLog(common.LogText("TokenAuthReadOnly GetTokenByKey database error: %s", err.Error()))
+					common.ApiErrorStatus(c, http.StatusInternalServerError, errors.New(common.TranslateMessage(c, i18n.MsgDatabaseError)))
+				}
+				c.Abort()
+				return
+			}
+
 		}
 
 		// TokenAuthReadOnly must keep allowing other token states to query read-only
@@ -505,23 +513,25 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 			}
 		}
 
-		userCache, err := model.GetUserCache(token.UserId)
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			// A self-deleted account keeps its API keys; they must read as invalid.
-			common.ApiErrorStatus(c, http.StatusUnauthorized, errors.New(common.TranslateMessage(c, i18n.MsgTokenInvalid)))
-			c.Abort()
-			return
-		}
-		if err != nil {
-			common.SysLog(common.LogText("TokenAuthReadOnly GetUserCache error for user %d: %v", token.UserId, err))
-			common.ApiErrorStatus(c, http.StatusInternalServerError, errors.New(common.TranslateMessage(c, i18n.MsgDatabaseError)))
-			c.Abort()
-			return
-		}
-		if userCache.Status != common.UserStatusEnabled {
-			common.ApiErrorStatus(c, http.StatusForbidden, errors.New(common.TranslateMessage(c, i18n.MsgAuthUserBanned)))
-			c.Abort()
-			return
+		if !oauth {
+			userCache, err := model.GetUserCache(token.UserId)
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				// A self-deleted account keeps its API keys; they must read as invalid.
+				common.ApiErrorStatus(c, http.StatusUnauthorized, errors.New(common.TranslateMessage(c, i18n.MsgTokenInvalid)))
+				c.Abort()
+				return
+			}
+			if err != nil {
+				common.SysLog(common.LogText("TokenAuthReadOnly GetUserCache error for user %d: %v", token.UserId, err))
+				common.ApiErrorStatus(c, http.StatusInternalServerError, errors.New(common.TranslateMessage(c, i18n.MsgDatabaseError)))
+				c.Abort()
+				return
+			}
+			if userCache.Status != common.UserStatusEnabled {
+				common.ApiErrorStatus(c, http.StatusForbidden, errors.New(common.TranslateMessage(c, i18n.MsgAuthUserBanned)))
+				c.Abort()
+				return
+			}
 		}
 
 		c.Set("id", token.UserId)
@@ -532,66 +542,77 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 }
 
 func TokenAuth() func(c *gin.Context) {
+	return tokenAuth("")
+}
+
+func tokenAuth(scope string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		// 先检测是否为ws
-		applyWebSocketSubprotocolAuthorization(c.Request.Header)
-		// 检查path包含/v1/messages 或 /v1/models
-		if strings.Contains(c.Request.URL.Path, "/v1/messages") || strings.Contains(c.Request.URL.Path, "/v1/models") {
-			anthropicKey := c.Request.Header.Get("x-api-key")
-			if anthropicKey != "" {
-				c.Request.Header.Set("Authorization", "Bearer "+anthropicKey)
-			}
+		token, oauth := tryModelOAuth(c, scope, true)
+		if oauth && token == nil {
+			return
 		}
-		// gemini api 从query中获取key
-		if c.Request.URL.Path == "/v1/models" ||
-			strings.HasPrefix(c.Request.URL.Path, "/v1beta/models") ||
-			strings.HasPrefix(c.Request.URL.Path, "/v1beta/openai/models") ||
-			strings.HasPrefix(c.Request.URL.Path, "/v1/models/") {
-			skKey := c.Query("key")
-			if skKey != "" {
-				c.Request.Header.Set("Authorization", "Bearer "+skKey)
+		var err error
+		var parts []string
+		if !oauth {
+			// 先检测是否为ws
+			applyWebSocketSubprotocolAuthorization(c.Request.Header)
+			// 检查path包含/v1/messages 或 /v1/models
+			if strings.Contains(c.Request.URL.Path, "/v1/messages") || strings.Contains(c.Request.URL.Path, "/v1/models") {
+				anthropicKey := c.Request.Header.Get("x-api-key")
+				if anthropicKey != "" {
+					c.Request.Header.Set("Authorization", "Bearer "+anthropicKey)
+				}
 			}
-			// 从x-goog-api-key header中获取key
-			xGoogKey := c.Request.Header.Get("x-goog-api-key")
-			if xGoogKey != "" {
-				c.Request.Header.Set("Authorization", "Bearer "+xGoogKey)
+			// gemini api 从query中获取key
+			if c.Request.URL.Path == "/v1/models" ||
+				strings.HasPrefix(c.Request.URL.Path, "/v1beta/models") ||
+				strings.HasPrefix(c.Request.URL.Path, "/v1beta/openai/models") ||
+				strings.HasPrefix(c.Request.URL.Path, "/v1/models/") {
+				skKey := c.Query("key")
+				if skKey != "" {
+					c.Request.Header.Set("Authorization", "Bearer "+skKey)
+				}
+				// 从x-goog-api-key header中获取key
+				xGoogKey := c.Request.Header.Get("x-goog-api-key")
+				if xGoogKey != "" {
+					c.Request.Header.Set("Authorization", "Bearer "+xGoogKey)
+				}
 			}
-		}
-		key := c.Request.Header.Get("Authorization")
-		parts := make([]string, 0)
-		if strings.HasPrefix(key, "Bearer ") || strings.HasPrefix(key, "bearer ") {
-			key = strings.TrimSpace(key[7:])
-		}
-		if key == "" || key == "midjourney-proxy" {
-			key = c.Request.Header.Get("mj-api-secret")
+			key := c.Request.Header.Get("Authorization")
 			if strings.HasPrefix(key, "Bearer ") || strings.HasPrefix(key, "bearer ") {
 				key = strings.TrimSpace(key[7:])
 			}
-			key = strings.TrimPrefix(key, "sk-")
-			parts = strings.Split(key, "-")
-			key = parts[0]
-		} else {
-			key = strings.TrimPrefix(key, "sk-")
-			parts = strings.Split(key, "-")
-			key = parts[0]
-		}
-		token, err := model.ValidateUserToken(key)
-		if token != nil {
-			id := c.GetInt("id")
-			if id == 0 {
-				c.Set("id", token.UserId)
-			}
-		}
-		if err != nil {
-			if errors.Is(err, model.ErrDatabase) {
-				common.SysLog(common.LogText("TokenAuth ValidateUserToken database error: %s", err.Error()))
-				abortWithOpenAiMessage(c, http.StatusInternalServerError,
-					common.TranslateMessage(c, i18n.MsgDatabaseError))
+			if key == "" || key == "midjourney-proxy" {
+				key = c.Request.Header.Get("mj-api-secret")
+				if strings.HasPrefix(key, "Bearer ") || strings.HasPrefix(key, "bearer ") {
+					key = strings.TrimSpace(key[7:])
+				}
+				key = strings.TrimPrefix(key, "sk-")
+				parts = strings.Split(key, "-")
+				key = parts[0]
 			} else {
-				abortWithOpenAiMessage(c, http.StatusUnauthorized,
-					common.TranslateMessage(c, i18n.MsgTokenInvalid))
+				key = strings.TrimPrefix(key, "sk-")
+				parts = strings.Split(key, "-")
+				key = parts[0]
 			}
-			return
+			token, err = model.ValidateUserToken(key)
+			if token != nil {
+				id := c.GetInt("id")
+				if id == 0 {
+					c.Set("id", token.UserId)
+				}
+			}
+			if err != nil {
+				if errors.Is(err, model.ErrDatabase) {
+					common.SysLog(common.LogText("TokenAuth ValidateUserToken database error: %s", err.Error()))
+					abortWithOpenAiMessage(c, http.StatusInternalServerError,
+						common.TranslateMessage(c, i18n.MsgDatabaseError))
+				} else {
+					abortWithOpenAiMessage(c, http.StatusUnauthorized,
+						common.TranslateMessage(c, i18n.MsgTokenInvalid))
+				}
+				return
+			}
 		}
 
 		allowIps := token.GetIpLimits()
@@ -624,6 +645,10 @@ func TokenAuth() func(c *gin.Context) {
 		}
 		userEnabled := userCache.Status == common.UserStatusEnabled
 		if !userEnabled {
+			if oauth {
+				abortWithOpenAiMessage(c, http.StatusUnauthorized, common.TranslateMessage(c, i18n.MsgTokenInvalid))
+				return
+			}
 			abortWithOpenAiMessage(c, http.StatusForbidden, common.TranslateMessage(c, i18n.MsgAuthUserBanned))
 			return
 		}
@@ -631,6 +656,10 @@ func TokenAuth() func(c *gin.Context) {
 		userCache.WriteContext(c)
 
 		userGroup := userCache.Group
+		if oauth {
+			userGroup = token.OAuthAccountGroup
+			common.SetContextKey(c, constant.ContextKeyUserGroup, userGroup)
+		}
 		tokenGroup := token.Group
 		if tokenGroup != "" {
 			// check common.UserUsableGroups[userGroup]

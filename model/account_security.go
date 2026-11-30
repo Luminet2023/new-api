@@ -68,7 +68,8 @@ type AccountLoginMethods struct {
 }
 
 func UnbindUserOAuthForSession(identity AuthSessionIdentity, providerID int, enabled AccountLoginMethods) error {
-	return DB.Transaction(func(tx *gorm.DB) error {
+	var revocations modelOAuthLocalRevocationSet
+	if err := DB.Transaction(func(tx *gorm.DB) error {
 		if err := ValidateAuthSessionWithTx(tx, identity); err != nil {
 			return err
 		}
@@ -108,8 +109,17 @@ func UnbindUserOAuthForSession(identity AuthSessionIdentity, providerID int, ena
 		if !hasLogin {
 			return ErrLastLoginMethod
 		}
+		var err error
+		revocations, err = recordModelOAuthRevocations(tx, tx.Where("user_id = ? AND provider_id = ?", identity.UserID, providerID), true)
+		if err != nil {
+			return err
+		}
 		return tx.Delete(&binding).Error
-	})
+	}); err != nil {
+		return err
+	}
+	revocations.publish()
+	return nil
 }
 
 func UpdateUserBindColumnForSessionWithTx(tx *gorm.DB, identity AuthSessionIdentity, column, value string) error {

@@ -362,7 +362,12 @@ func EnabledListModels(c *gin.Context) {
 
 func RetrieveModel(c *gin.Context, modelType int) {
 	modelId := c.Param("model")
-	if aiModel, ok := openAIModelsMap[modelId]; ok {
+	aiModel, found := openAIModelsMap[modelId]
+	if token, oauth := service.ModelOAuthContextToken(c); oauth && token.ModelLimitsEnabled {
+		limits := token.GetModelLimitsMap()
+		found = found && (limits[modelId] || limits[ratio_setting.RoutingMatchModelName(modelId)])
+	}
+	if found {
 		switch modelType {
 		case constant.ChannelTypeAnthropic:
 			c.JSON(200, dto.AnthropicModel{

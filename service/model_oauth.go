@@ -1,0 +1,434 @@
+package service
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rsa"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/gin-gonic/gin"
+	"github.com/golang-jwt/jwt/v5"
+)
+
+const (
+	ModelOAuthReadScope    = "model.read"
+	ModelOAuthRequestScope = "model.request"
+	modelOAuthClockSkew    = model.ModelOAuthClockSkewSeconds * time.Second
+)
+
+var (
+	ErrModelOAuthScope       = errors.New("insufficient OAuth scope")
+	ErrModelOAuthUnavailable = errors.New("OAuth model authentication is unavailable")
+)
+
+type ModelOAuthClaims struct {
+	jwt.RegisteredClaims
+	ClientID     string `json:"azp"`
+	Type         string `json:"typ"`
+	SessionID    string `json:"sid"`
+	Scope        string `json:"scope"`
+	Confirmation any    `json:"cnf"`
+}
+
+type oauthModelCredential struct {
+	claims  *ModelOAuthClaims
+	token   *model.Token
+	jwksURL string
+}
+
+const modelOAuthContext = "model_oauth.credential"
+
+func SetModelOAuthCredential(c *gin.Context, claims *ModelOAuthClaims, token *model.Token, jwksURL string) {
+	c.Set(modelOAuthContext, oauthModelCredential{claims: claims, token: token, jwksURL: jwksURL})
+}
+
+func ModelOAuthContextToken(c *gin.Context) (*model.Token, bool) {
+	credential, ok := c.Get(modelOAuthContext)
+	if !ok {
+		return nil, false
+	}
+	return credential.(oauthModelCredential).token, true
+}
+
+func RecheckModelOAuthOperation(c *gin.Context) error {
+	value, ok := c.Get(modelOAuthContext)
+	if !ok {
+		return nil
+	}
+	credential := value.(oauthModelCredential)
+	ctx := c.Request.Context()
+	config, err := model.GetModelOAuthConfig(ctx)
+	if err != nil {
+		return ErrModelOAuthUnavailable
+	}
+	if credential.jwksURL != config.JWKSURL {
+		return model.ErrTokenInvalid
+	}
+	token, err := authorizeModelOAuthClaims(ctx, config, credential.claims, ModelOAuthRequestScope)
+	if err != nil {
+		return err
+	}
+	if token.Id != credential.token.Id {
+		return model.ErrTokenInvalid
+	}
+	// Realtime keeps the initial routing and restriction snapshot. Reconnect to
+	// apply any policy changes instead of continuing on a now-ineligible channel.
+	if token.ModelLimitsEnabled != credential.token.ModelLimitsEnabled ||
+		token.ModelLimits != credential.token.ModelLimits ||
+		token.Group != credential.token.Group ||
+		token.OAuthAccountGroup != credential.token.OAuthAccountGroup ||
+		token.UnlimitedQuota != credential.token.UnlimitedQuota ||
+		token.AutoGroups != credential.token.AutoGroups ||
+		token.CrossGroupRetry != credential.token.CrossGroupRetry ||
+		!slices.Equal(token.GetIpLimits(), credential.token.GetIpLimits()) {
+		return model.ErrTokenInvalid
+	}
+	return nil
+}
+
+func AuthenticateModelOAuth(ctx context.Context, config model.ModelOAuthConfig, raw, scope string) (*model.Token, *ModelOAuthClaims, error) {
+	claims, err := verifyModelOAuthJWT(ctx, config, raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	token, err := authorizeModelOAuthClaims(ctx, config, claims, scope)
+	return token, claims, err
+}
+
+func authorizeModelOAuthClaims(ctx context.Context, config model.ModelOAuthConfig, claims *ModelOAuthClaims, scope string) (*model.Token, error) {
+	now := time.Now()
+	if !config.Enabled || claims.Issuer != config.Issuer || claims.SessionID == "" ||
+		!claims.ExpiresAt.After(now) ||
+		claims.ExpiresAt.Time.Sub(claims.IssuedAt.Time) > time.Duration(config.RevocationTTLSeconds)*time.Second-modelOAuthClockSkew ||
+		!slices.Contains(claims.Audience, config.Audience) || !slices.Contains(config.ApprovedClientIDs, claims.ClientID) {
+		return nil, model.ErrTokenInvalid
+	}
+	if err := model.CheckModelOAuthRevocation(ctx, claims.Issuer, claims.Subject, claims.SessionID, claims.IssuedAt.Unix()); err != nil {
+		return nil, err
+	}
+	token, err := model.GetModelOAuthToken(ctx, claims.Issuer, claims.Subject, claims.IssuedAt.Unix())
+	if err != nil {
+		return nil, err
+	}
+	if scope == "" || !slices.Contains(strings.Split(claims.Scope, " "), scope) {
+		return nil, ErrModelOAuthScope
+	}
+	if token.Status != common.TokenStatusEnabled || scope == ModelOAuthRequestScope && !token.UnlimitedQuota && token.RemainQuota <= 0 {
+		return nil, model.ErrTokenInvalid
+	}
+	return token, nil
+}
+
+// VerifyModelOAuthBinding accepts only the access token received by the site's
+// existing OAuth callback, for that web client's azp and userinfo subject. Its
+// token need not have the separate audience or scopes used by model clients.
+func VerifyModelOAuthBinding(ctx context.Context, raw, subject, clientID string, providerID int) (model.ModelOAuthIdentity, error) {
+	if !model.ModelOAuthConfigured() || strings.Count(raw, ".") != 2 || len(raw) > 16384 {
+		return model.ModelOAuthIdentity{}, nil
+	}
+	config, err := model.GetModelOAuthConfig(ctx)
+	if err != nil || config.Issuer == "" {
+		return model.ModelOAuthIdentity{}, err
+	}
+	var candidate ModelOAuthClaims
+	if _, _, err := jwt.NewParser().ParseUnverified(raw, &candidate); err != nil || candidate.Issuer != config.Issuer {
+		return model.ModelOAuthIdentity{}, nil
+	}
+	claims, err := verifyModelOAuthJWT(ctx, config, raw)
+	if err != nil {
+		return model.ModelOAuthIdentity{}, err
+	}
+	if claims.Subject != subject || claims.ClientID != clientID {
+		return model.ModelOAuthIdentity{}, model.ErrTokenInvalid
+	}
+	return model.ModelOAuthIdentity{Issuer: claims.Issuer, Subject: subject, ProviderID: providerID}, nil
+}
+
+var modelOAuthJWTParser = jwt.NewParser(
+	jwt.WithValidMethods([]string{"RS256", "ES256", "EdDSA"}),
+	jwt.WithExpirationRequired(), jwt.WithIssuedAt(), jwt.WithLeeway(modelOAuthClockSkew),
+	jwt.WithStrictDecoding(),
+)
+
+func verifyModelOAuthJWT(ctx context.Context, config model.ModelOAuthConfig, raw string) (*ModelOAuthClaims, error) {
+	if len(raw) > 16384 {
+		return nil, model.ErrTokenInvalid
+	}
+	var claims ModelOAuthClaims
+	var keyErr error
+	_, err := modelOAuthJWTParser.ParseWithClaims(raw, &claims, func(token *jwt.Token) (any, error) {
+		kid, _ := token.Header["kid"].(string)
+		typ, _ := token.Header["typ"].(string)
+		if kid == "" || len(kid) > 256 || typ != "JWT" && typ != "at+jwt" ||
+			token.Header["crit"] != nil || token.Header["jku"] != nil ||
+			token.Header["x5u"] != nil || token.Header["jwk"] != nil || token.Header["b64"] != nil {
+			return nil, model.ErrTokenInvalid
+		}
+		key, err := modelOAuthKeys.key(ctx, config, kid, token.Method.Alg())
+		keyErr = err
+		return key, err
+	})
+	if errors.Is(keyErr, ErrModelOAuthUnavailable) {
+		return nil, keyErr
+	}
+	if err != nil || claims.Type != "Bearer" || claims.Confirmation != nil || claims.Issuer != config.Issuer ||
+		!ValidModelOAuthID(claims.Subject) || !ValidModelOAuthID(claims.ClientID) ||
+		claims.SessionID != "" && !ValidModelOAuthID(claims.SessionID) ||
+		claims.IssuedAt == nil || claims.IssuedAt.Unix() <= 0 || !claims.IssuedAt.Before(claims.ExpiresAt.Time) || !claims.ExpiresAt.After(time.Now()) {
+		return nil, model.ErrTokenInvalid
+	}
+	return &claims, nil
+}
+
+func ValidModelOAuthID(id string) bool {
+	return id != "" && len(id) <= 256 && !strings.ContainsFunc(id, func(r rune) bool {
+		return r <= ' ' || r == 127 || r == '/'
+	})
+}
+
+func ValidateModelOAuthSettings(settings model.ModelOAuthSettings) error {
+	if settings.Issuer != "" {
+		if _, err := ModelOAuthRealm(settings.Issuer); err != nil {
+			return err
+		}
+	}
+	if settings.JWKSURL != "" {
+		if _, err := modelOAuthHTTPSURL(settings.JWKSURL); err != nil {
+			return err
+		}
+	}
+	if len(settings.Audience) > 256 || strings.ContainsAny(settings.Audience, " \t\r\n") {
+		return common.NewMessage("Invalid OAuth audience")
+	}
+	if len(settings.ApprovedClientIDs) > 100 {
+		return common.NewMessage("Too many approved OAuth clients")
+	}
+	clients := make(map[string]bool, len(settings.ApprovedClientIDs))
+	for _, id := range settings.ApprovedClientIDs {
+		if !ValidModelOAuthID(id) || clients[id] {
+			return common.NewMessage("Invalid or duplicate OAuth client ID")
+		}
+		clients[id] = true
+	}
+	if settings.RevocationTTLSeconds < 60 || settings.RevocationTTLSeconds > 86430 {
+		return common.NewMessage("OAuth revocation TTL must be between 60 and 86430 seconds")
+	}
+	if settings.Enabled && (settings.Issuer == "" || settings.Audience == "" || len(settings.ApprovedClientIDs) == 0) {
+		return common.NewMessage("Configure the issuer, audience and approved clients before enabling OAuth model access")
+	}
+	return nil
+}
+
+func ValidateModelOAuthRuntime(ctx context.Context, config model.ModelOAuthConfig) error {
+	if config.WebhookSecret == "" {
+		return common.NewMessage("Set a webhook secret before enabling OAuth model access")
+	}
+	if !common.RedisEnabled || common.RDB == nil || common.RDB.Ping(ctx).Err() != nil {
+		return common.NewMessage("Shared Redis is required for OAuth model access")
+	}
+	if _, err := loadModelOAuthKeys(ctx, config); err != nil {
+		return common.NewMessage("Could not load OAuth signing keys")
+	}
+	return nil
+}
+
+func ModelOAuthRealm(issuer string) (string, error) {
+	parsed, err := modelOAuthHTTPSURL(issuer)
+	if err != nil {
+		return "", err
+	}
+	parts := strings.Split(parsed.Path, "/")
+	if len(parts) < 3 || parts[len(parts)-2] != "realms" || !ValidModelOAuthID(parts[len(parts)-1]) ||
+		strings.HasSuffix(issuer, "/") || parsed.RawPath != "" {
+		return "", common.NewMessage("Enter a Keycloak realm issuer URL")
+	}
+	return parts[len(parts)-1], nil
+}
+
+func modelOAuthHTTPSURL(raw string) (*url.URL, error) {
+	parsed, err := url.Parse(raw)
+	if err != nil || len(raw) > 512 || parsed.Scheme != "https" || parsed.Hostname() == "" ||
+		parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.ForceQuery {
+		return nil, common.NewMessage("Enter an HTTPS URL without credentials, a query or a fragment")
+	}
+	return parsed, nil
+}
+
+type modelOAuthSigningKey struct {
+	alg string
+	key any
+}
+
+type modelOAuthKeyCache struct {
+	mu          sync.Mutex
+	issuer      string
+	configured  string
+	keys        map[string]modelOAuthSigningKey
+	lastAttempt time.Time
+	validUntil  time.Time
+}
+
+var modelOAuthKeys modelOAuthKeyCache
+
+func (cache *modelOAuthKeyCache) key(ctx context.Context, config model.ModelOAuthConfig, kid, alg string) (any, error) {
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	now := time.Now()
+	if cache.issuer != config.Issuer || cache.configured != config.JWKSURL {
+		cache.issuer, cache.configured = config.Issuer, config.JWKSURL
+		cache.keys, cache.lastAttempt, cache.validUntil = nil, time.Time{}, time.Time{}
+	}
+	if stored, found := cache.keys[kid]; now.Before(cache.validUntil) && found {
+		if stored.alg == alg {
+			return stored.key, nil
+		}
+		return nil, model.ErrTokenInvalid
+	}
+	if now.Sub(cache.lastAttempt) < 30*time.Second {
+		if now.Before(cache.validUntil) {
+			return nil, model.ErrTokenInvalid
+		}
+		return nil, ErrModelOAuthUnavailable
+	}
+	cache.lastAttempt = now
+	keys, err := loadModelOAuthKeys(ctx, config)
+	if err != nil {
+		return nil, ErrModelOAuthUnavailable
+	}
+	cache.keys, cache.validUntil = keys, now.Add(5*time.Minute)
+	if stored, found := keys[kid]; found && stored.alg == alg {
+		return stored.key, nil
+	}
+	return nil, model.ErrTokenInvalid
+}
+
+var modelOAuthMetadataClient = func() *http.Client {
+	client := newProtectedFetchHTTPClient()
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	client.Timeout = 4 * time.Second
+	return client
+}()
+
+func readModelOAuthMetadata(ctx context.Context, address string, target any) error {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+	if err != nil {
+		return err
+	}
+	res, err := modelOAuthMetadataClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected OAuth metadata status %d", res.StatusCode)
+	}
+	const maxSize = 512 << 10
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxSize+1))
+	if err != nil {
+		return err
+	}
+	if len(body) > maxSize {
+		return errors.New("OAuth metadata is too large")
+	}
+	return common.Unmarshal(body, target)
+}
+
+func loadModelOAuthKeys(ctx context.Context, config model.ModelOAuthConfig) (map[string]modelOAuthSigningKey, error) {
+	issuer, err := modelOAuthHTTPSURL(config.Issuer)
+	if err != nil {
+		return nil, err
+	}
+	address := config.JWKSURL
+	if address == "" {
+		var discovery struct {
+			Issuer string `json:"issuer"`
+			JWKS   string `json:"jwks_uri"`
+		}
+		if err = readModelOAuthMetadata(ctx, config.Issuer+"/.well-known/openid-configuration", &discovery); err != nil {
+			return nil, err
+		}
+		if discovery.Issuer != config.Issuer {
+			return nil, errors.New("OAuth discovery issuer mismatch")
+		}
+		discovered, err := modelOAuthHTTPSURL(discovery.JWKS)
+		if err != nil || !strings.EqualFold(discovered.Host, issuer.Host) {
+			return nil, errors.New("OAuth discovery signing keys are outside the issuer origin")
+		}
+		address = discovery.JWKS
+	}
+	if _, err = modelOAuthHTTPSURL(address); err != nil {
+		return nil, err
+	}
+	var jwks struct {
+		Keys []struct {
+			KID, Kty, Alg, Use, N, E, Crv, X, Y string
+		} `json:"keys"`
+	}
+	if err = readModelOAuthMetadata(ctx, address, &jwks); err != nil {
+		return nil, err
+	}
+	keys := make(map[string]modelOAuthSigningKey, len(jwks.Keys))
+	decode := base64.RawURLEncoding.Strict().DecodeString
+	for _, jwk := range jwks.Keys {
+		if jwk.KID == "" || jwk.Use != "" && jwk.Use != "sig" {
+			continue
+		}
+		var public any
+		switch {
+		case jwk.Alg == "RS256" && jwk.Kty == "RSA":
+			n, nErr := decode(jwk.N)
+			e, eErr := decode(jwk.E)
+			if nErr != nil || eErr != nil || len(n) > 1024 || len(e) > 4 {
+				continue
+			}
+			modulus, exponent := new(big.Int).SetBytes(n), new(big.Int).SetBytes(e).Int64()
+			if modulus.BitLen() < 2048 || exponent < 3 || exponent > 2147483647 || exponent%2 == 0 {
+				continue
+			}
+			public = &rsa.PublicKey{N: modulus, E: int(exponent)}
+		case jwk.Alg == "ES256" && jwk.Kty == "EC" && jwk.Crv == "P-256":
+			x, xErr := decode(jwk.X)
+			y, yErr := decode(jwk.Y)
+			if xErr != nil || yErr != nil || len(x) != 32 || len(y) != 32 {
+				continue
+			}
+			point := &ecdsa.PublicKey{Curve: elliptic.P256(), X: new(big.Int).SetBytes(x), Y: new(big.Int).SetBytes(y)}
+			if !point.Curve.IsOnCurve(point.X, point.Y) {
+				continue
+			}
+			public = point
+		case jwk.Alg == "EdDSA" && jwk.Kty == "OKP" && jwk.Crv == "Ed25519":
+			x, err := decode(jwk.X)
+			if err != nil || len(x) != ed25519.PublicKeySize {
+				continue
+			}
+			public = ed25519.PublicKey(x)
+		default:
+			continue
+		}
+		if _, duplicate := keys[jwk.KID]; duplicate {
+			return nil, errors.New("duplicate OAuth signing key ID")
+		}
+		keys[jwk.KID] = modelOAuthSigningKey{alg: jwk.Alg, key: public}
+	}
+	if len(keys) == 0 {
+		return nil, errors.New("OAuth issuer did not provide a supported signing key")
+	}
+	return keys, nil
+}

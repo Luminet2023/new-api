@@ -38,6 +38,7 @@ func writeSecurityOperationError(c *gin.Context, err error) {
 	status := http.StatusOK
 	var code, message string
 	var protocolError *protocol.Error
+	var responseMessage *common.Message
 	switch {
 	case errors.Is(err, passkeysvc.ErrRPIDUnavailable):
 		code, message = "PASSKEY_RP_ID_UNAVAILABLE", "This Passkey domain is not available on this website. Use its original website or another verification method."
@@ -81,6 +82,9 @@ func writeSecurityOperationError(c *gin.Context, err error) {
 	case errors.Is(err, service.ErrVerificationContextInvalid):
 		status = http.StatusBadRequest
 		code, message = "SECURITY_CONTEXT_INVALID", service.ErrVerificationContextInvalid.Error()
+	case errors.Is(err, service.ErrModelOAuthSettingsInvalid) && errors.As(err, &responseMessage):
+		status = http.StatusBadRequest
+		code = "MODEL_OAUTH_SETTINGS_INVALID"
 	case errors.Is(err, service.ErrVerificationForbidden):
 		status = http.StatusForbidden
 		code, message = "SECURITY_ACTION_FORBIDDEN", service.ErrVerificationForbidden.Error()
@@ -132,7 +136,10 @@ func writeSecurityOperationError(c *gin.Context, err error) {
 	}
 	// Every message above is fixed English text, so it is also the key the web
 	// console translates.
-	common.ApiErrorStatus(c, status, common.NewMessage(message), gin.H{"code": code})
+	if responseMessage == nil {
+		responseMessage = common.NewMessage(message)
+	}
+	common.ApiErrorStatus(c, status, responseMessage, gin.H{"code": code})
 }
 
 // writeAccountStatusError responds with a web console message under a non-200
