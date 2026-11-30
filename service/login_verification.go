@@ -25,13 +25,22 @@ type LegacyGitHubMigration struct {
 	LegacyID string
 }
 
+// LoginCompletion carries authenticated identity changes until sign-in completes.
+type LoginCompletion struct {
+	LegacyGitHub *LegacyGitHubMigration
+	ModelOAuth   model.ModelOAuthIdentity
+}
+
 // loginFlowPayload stays comparable; completion compares it with the bound copy.
 type loginFlowPayload struct {
 	AuthVersion int64  `json:"auth_version"`
 	LoginMethod string `json:"login_method"`
 	// The GitHub binding rewrite waiting for this verification, if any.
-	PendingGitHubID       string `json:"pending_github_id,omitempty"`
-	PendingGitHubLegacyID string `json:"pending_github_legacy_id,omitempty"`
+	PendingGitHubID             string `json:"pending_github_id,omitempty"`
+	PendingGitHubLegacyID       string `json:"pending_github_legacy_id,omitempty"`
+	PendingModelOAuthIssuer     string `json:"pending_model_oauth_issuer,omitempty"`
+	PendingModelOAuthSubject    string `json:"pending_model_oauth_subject,omitempty"`
+	PendingModelOAuthProviderID int    `json:"pending_model_oauth_provider_id,omitempty"`
 }
 
 // LoginVerification is server-owned state read from a primary-authenticated flow.
@@ -42,7 +51,11 @@ type LoginVerification struct {
 	payload loginFlowPayload
 }
 
-func StartLoginVerification(user *model.User, loginMethod string, migration *LegacyGitHubMigration) (*LoginChallenge, error) {
+func StartLoginVerification(user *model.User, loginMethod string, completion *LoginCompletion) (*LoginChallenge, error) {
+	var migration *LegacyGitHubMigration
+	if completion != nil {
+		migration = completion.LegacyGitHub
+	}
 	if user == nil || user.Id <= 0 || user.AuthVersion <= 0 || loginMethod == "" {
 		return nil, model.ErrAuthFlowInvalid
 	}
@@ -72,6 +85,11 @@ func StartLoginVerification(user *model.User, loginMethod string, migration *Leg
 	payload := loginFlowPayload{AuthVersion: state.AuthVersion, LoginMethod: loginMethod}
 	if migration != nil {
 		payload.PendingGitHubID, payload.PendingGitHubLegacyID = migration.GitHubID, migration.LegacyID
+	}
+	if completion != nil {
+		payload.PendingModelOAuthIssuer = completion.ModelOAuth.Issuer
+		payload.PendingModelOAuthSubject = completion.ModelOAuth.Subject
+		payload.PendingModelOAuthProviderID = completion.ModelOAuth.ProviderID
 	}
 	encoded, err := common.Marshal(payload)
 	if err != nil {
@@ -163,6 +181,14 @@ func CompleteLoginVerification(token string, verification *LoginVerification, me
 		}
 		if err := requireLoginVerificationMethod(state, method); err != nil {
 			return err
+		}
+		if payload.PendingModelOAuthIssuer != "" {
+			if err := model.ConfirmModelOAuthBindingWithTx(tx, state.UserID, model.ModelOAuthIdentity{
+				Issuer: payload.PendingModelOAuthIssuer, Subject: payload.PendingModelOAuthSubject,
+				ProviderID: payload.PendingModelOAuthProviderID,
+			}); err != nil {
+				return err
+			}
 		}
 		if payload.PendingGitHubID == "" {
 			return nil

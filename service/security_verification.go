@@ -2,6 +2,8 @@ package service
 
 import (
 	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -44,6 +46,7 @@ const (
 	VerificationScopeAdminUserManage       = "admin.user.manage"
 	VerificationScopeAdminUserPasskeyReset = "admin.user.passkey.reset"
 	VerificationScopeAdminUserTwoFADisable = "admin.user.2fa.disable"
+	VerificationScopeModelOAuthUpdate      = "admin.model_oauth.update"
 	VerificationScopeAdminUserBindingClear = "admin.user.binding.clear"
 	verificationScopeAdminUserPrefix       = "admin.user."
 )
@@ -97,6 +100,11 @@ type AdminUserBindingContext struct {
 	UserID      int    `json:"user_id"`
 	BindingType string `json:"binding_type,omitempty"`
 	ProviderID  int    `json:"provider_id,omitempty"`
+}
+
+type ModelOAuthUpdateContext struct {
+	Settings            model.ModelOAuthSettings `json:"settings"`
+	WebhookSecretSHA256 string                   `json:"webhook_secret_sha256,omitempty"`
 }
 
 type AdminUserCreateContext struct {
@@ -220,6 +228,22 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 			return VerificationBinding{}, ErrVerificationContextInvalid
 		}
 		normalized = context
+	case VerificationScopeModelOAuthUpdate:
+		var context ModelOAuthUpdateContext
+		if common.Unmarshal(operation.Context, &context) != nil || len(fields) < 1 || len(fields) > 2 ||
+			len(fields["settings"]) == 0 || ValidateModelOAuthSettings(context.Settings) != nil {
+			return VerificationBinding{}, ErrVerificationContextInvalid
+		}
+		if len(fields) == 2 {
+			hash, err := hex.DecodeString(context.WebhookSecretSHA256)
+			if err != nil || len(hash) != sha256.Size || context.WebhookSecretSHA256 != strings.ToLower(context.WebhookSecretSHA256) {
+				return VerificationBinding{}, ErrVerificationContextInvalid
+			}
+		}
+		if context.Settings.ApprovedClientIDs == nil {
+			context.Settings.ApprovedClientIDs = []string{}
+		}
+		normalized = context
 	case VerificationScopeAdminUserCreate:
 		var context AdminUserCreateContext
 		if len(fields) != 1 || common.Unmarshal(fields["role"], &context.Role) != nil || context.Role < common.RoleAdminUser || !common.IsValidateRole(context.Role) {
@@ -330,7 +354,7 @@ func securityVerificationPolicy(scope string, state model.UserVerificationState)
 		VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
 		VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
 		VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,
-		VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear:
+		VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear, VerificationScopeModelOAuthUpdate:
 		if scope == VerificationScopeAccountDelete && state.Role == common.RoleRootUser {
 			return nil, ErrVerificationForbidden
 		}
@@ -375,7 +399,7 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 	if state.Status != common.UserStatusEnabled || state.AuthVersion != identity.UserAuthVersion {
 		return nil, ErrAuthTokenInvalid
 	}
-	if scope == VerificationScopeChannelKeyRead && state.Role != common.RoleRootUser {
+	if (scope == VerificationScopeChannelKeyRead || scope == VerificationScopeModelOAuthUpdate) && state.Role != common.RoleRootUser {
 		return nil, ErrVerificationForbidden
 	}
 	if strings.HasPrefix(scope, verificationScopeAdminUserPrefix) && state.Role < common.RoleAdminUser {
@@ -395,7 +419,7 @@ func GetVerificationRequirements(identity AuthIdentity, scope string) (*Verifica
 			case VerificationScopeAccountBind, VerificationScopeAccountUnbind, VerificationScopePasswordSet, VerificationScopePasswordChange, VerificationScopeAccountDelete,
 				VerificationScopeAdminUserCreate, VerificationScopeAdminUserUpdate, VerificationScopeAdminUserDelete,
 				VerificationScopeAdminUserManage, VerificationScopeAdminUserPasskeyReset,
-				VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear:
+				VerificationScopeAdminUserTwoFADisable, VerificationScopeAdminUserBindingClear, VerificationScopeModelOAuthUpdate:
 				methods[i].Available, methods[i].Reason = false, "Password authentication is disabled."
 			}
 		}

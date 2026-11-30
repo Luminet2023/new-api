@@ -791,11 +791,22 @@ func (user *User) Update(updatePassword bool) error {
 	if err := DB.Model(&User{}).Where("id = ?", user.Id).Select("auth_version").Find(&previousAuthVersion).Error; err != nil {
 		return err
 	}
+	disabling := user.Status == common.UserStatusDisabled
+	var revocations modelOAuthLocalRevocationSet
 	if err := DB.Transaction(func(tx *gorm.DB) error {
-		return user.UpdateWithTx(tx, updatePassword)
+		if err := user.UpdateWithTx(tx, updatePassword); err != nil {
+			return err
+		}
+		if disabling {
+			var err error
+			revocations, err = recordModelOAuthRevocations(tx, tx.Where("user_id = ?", user.Id), false)
+			return err
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
+	revocations.publish()
 	if err := updateUserCache(*user); err != nil {
 		return err
 	}
@@ -924,9 +935,17 @@ func (user *User) ClearBinding(bindingType string) error {
 		return errors.New("invalid binding type")
 	}
 
+	var revocations modelOAuthLocalRevocationSet
 	if err := DB.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&User{}).Where("id = ?", user.Id).Update(column, "").Error; err != nil {
 			return err
+		}
+		if bindingType == "oidc" {
+			var err error
+			revocations, err = recordModelOAuthRevocations(tx, tx.Where("user_id = ? AND provider_id = 0", user.Id), true)
+			if err != nil {
+				return err
+			}
 		}
 		if bindingType == ExternalIdentityProviderTelegram {
 			return ReleaseExternalIdentityWithTx(tx, ExternalIdentityProviderTelegram, user.Id)
@@ -935,6 +954,8 @@ func (user *User) ClearBinding(bindingType string) error {
 	}); err != nil {
 		return err
 	}
+
+	revocations.publish()
 
 	if err := DB.Where("id = ?", user.Id).First(user).Error; err != nil {
 		return err
@@ -958,6 +979,7 @@ func (user *User) delete(identity *AuthSessionIdentity) (int64, error) {
 	}
 	var nextAuthVersion int64
 	var revokedAccessTokens int64
+	var revocations modelOAuthLocalRevocationSet
 	if err := DB.Transaction(func(tx *gorm.DB) error {
 		if identity != nil {
 			if err := ValidateAuthSessionWithTx(tx, *identity); err != nil {
@@ -980,10 +1002,15 @@ func (user *User) delete(identity *AuthSessionIdentity) (int64, error) {
 		if err != nil {
 			return err
 		}
+		revocations, err = recordModelOAuthRevocations(tx, tx.Where("user_id = ?", user.Id), true)
+		if err != nil {
+			return err
+		}
 		return tx.Delete(user).Error
 	}); err != nil {
 		return 0, err
 	}
+	revocations.publish()
 	if err := publishCommittedUserAuthVersion(user.Id, nextAuthVersion); err != nil {
 		return revokedAccessTokens, err
 	}
@@ -1000,6 +1027,7 @@ func (user *User) HardDelete() (int64, error) {
 	var tokens []Token
 	var deletedAuthVersion int64
 	var revokedAccessTokens int64
+	var revocations modelOAuthLocalRevocationSet
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var err error
 		deletedAuthVersion, err = IncrementUserAuthVersionWithTx(tx, user.Id)
@@ -1015,6 +1043,10 @@ func (user *User) HardDelete() (int64, error) {
 				return err
 			}
 		}
+		revocations, err = recordModelOAuthRevocations(tx, tx.Where("user_id = ?", user.Id), true)
+		if err != nil {
+			return err
+		}
 		if err := deleteUserAuthenticationData(tx, user.Id); err != nil {
 			return err
 		}
@@ -1023,6 +1055,7 @@ func (user *User) HardDelete() (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	revocations.publish()
 	if err := publishCommittedUserAuthVersion(user.Id, deletedAuthVersion); err != nil {
 		common.SysError(common.LogText("failed to publish auth tombstone after hard deleting user %d: %v", user.Id, err))
 	}

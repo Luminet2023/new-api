@@ -140,6 +140,26 @@ func CreateUserSession(session *UserSession) error {
 	return publishCreatedUserSession(session, cacheDeadline)
 }
 
+func CreateUserSessionWithModelOAuth(session *UserSession, identity ModelOAuthIdentity) error {
+	cacheDeadline := userSessionCacheDeadline()
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		var user User
+		if err := lockForUpdate(tx).Select("id", "auth_version").First(&user, session.UserID).Error; err != nil {
+			return err
+		}
+		if user.AuthVersion != session.UserAuthVersion {
+			return ErrUserSessionInactive
+		}
+		if err := ConfirmModelOAuthBindingWithTx(tx, user.Id, identity); err != nil {
+			return err
+		}
+		return createUserSessionWithTx(tx, session)
+	}); err != nil {
+		return err
+	}
+	return publishCreatedUserSession(session, cacheDeadline)
+}
+
 func createUserSessionWithTx(tx *gorm.DB, session *UserSession) error {
 	now := time.Now().Unix()
 	if session == nil || session.SID == "" || session.UserID <= 0 || session.UserAuthVersion <= 0 || session.RefreshHash == "" || session.ExpiresAt <= now {

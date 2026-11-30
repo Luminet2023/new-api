@@ -90,6 +90,17 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 					return
 				}
 
+				if err := service.RecheckModelOAuthOperation(c); err != nil {
+					failure, _ := common.Marshal(gin.H{"type": "error", "error": gin.H{
+						"code": "access_denied", "message": "OAuth model authorization is no longer valid",
+					}})
+					if err := writeClient(failure); err != nil {
+						errChan <- fmt.Errorf("write realtime authorization error: %w", err)
+						return
+					}
+					continue
+				}
+
 				realtimeEvent := &dto.RealtimeEvent{}
 				err = common.Unmarshal(message, realtimeEvent)
 				if err != nil {

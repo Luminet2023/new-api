@@ -131,7 +131,25 @@ func UpdateUserOAuthBinding(userId, providerId int, newProviderUserId string) er
 
 // DeleteUserOAuthBinding deletes an OAuth binding
 func DeleteUserOAuthBinding(userId, providerId int) error {
-	return DB.Where("user_id = ? AND provider_id = ?", userId, providerId).Delete(&UserOAuthBinding{}).Error
+	var revocations modelOAuthLocalRevocationSet
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		if ModelOAuthConfigured() {
+			var user User
+			if err := lockForUpdate(tx).Select("id").First(&user, userId).Error; err != nil {
+				return err
+			}
+		}
+		var err error
+		revocations, err = recordModelOAuthRevocations(tx, tx.Where("user_id = ? AND provider_id = ?", userId, providerId), true)
+		if err != nil {
+			return err
+		}
+		return tx.Where("user_id = ? AND provider_id = ?", userId, providerId).Delete(&UserOAuthBinding{}).Error
+	}); err != nil {
+		return err
+	}
+	revocations.publish()
+	return nil
 }
 
 func deleteUserOAuthBindingsByUserId(tx *gorm.DB, userId int) error {

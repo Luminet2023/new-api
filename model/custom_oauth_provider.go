@@ -138,8 +138,14 @@ func UpdateCustomOAuthProvider(provider *CustomOAuthProvider) error {
 // DeleteCustomOAuthProvider deletes a custom OAuth provider by ID, with its
 // sync topic bump in the same transaction.
 func DeleteCustomOAuthProvider(id int) error {
-	return DB.Transaction(func(tx *gorm.DB) error {
-		// First, delete all user bindings for this provider
+	var revocations modelOAuthLocalRevocationSet
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		var err error
+		revocations, err = recordModelOAuthRevocations(tx, tx.Where("provider_id = ?", id), true)
+		if err != nil {
+			return err
+		}
+		// Delete all user bindings for this provider
 		if err := tx.Where("provider_id = ?", id).Delete(&UserOAuthBinding{}).Error; err != nil {
 			return err
 		}
@@ -147,7 +153,11 @@ func DeleteCustomOAuthProvider(id int) error {
 			return err
 		}
 		return bumpSyncTopic(tx, SyncTopicOAuthProviders)
-	})
+	}); err != nil {
+		return err
+	}
+	revocations.publish()
+	return nil
 }
 
 // IsSlugTaken checks if a slug is already taken by another provider

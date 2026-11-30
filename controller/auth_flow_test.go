@@ -1166,3 +1166,31 @@ func TestOAuthRegistrationPersistsInviter(t *testing.T) {
 		})
 	}
 }
+
+func TestModelOAuthProvisionsOnlyAfterLoginVerification(t *testing.T) {
+	user, _ := setupSecurityEnrollmentTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Token{}, &model.ModelOAuthBinding{}))
+	require.NoError(t, model.DB.Model(user).Update("oidc_id", "confirmed-subject").Error)
+	factor := &model.TwoFA{UserId: user.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}
+	require.NoError(t, model.DB.Create(factor).Error)
+	challenge, err := service.StartLoginVerification(user, "oauth:oidc", &service.LoginCompletion{
+		ModelOAuth: model.ModelOAuthIdentity{Issuer: "https://issuer.example/realms/test", Subject: "confirmed-subject"},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, challenge)
+	var count int64
+	require.NoError(t, model.DB.Model(&model.Token{}).Where("oauth_owner_id = ?", user.Id).Count(&count).Error)
+	assert.Zero(t, count)
+
+	code, err := totp.GenerateCode(factor.Secret, time.Now())
+	require.NoError(t, err)
+	bundle, _, err := service.VerifyLoginCode(challenge.FlowToken, code, "127.0.0.1", "fixture")
+	require.NoError(t, err)
+	assert.Equal(t, "oauth:oidc", bundle.Session.LoginMethod)
+	var token model.Token
+	require.NoError(t, model.DB.Where("oauth_owner_id = ?", user.Id).First(&token).Error)
+	assert.Equal(t, "OAuth", token.Name)
+	assert.Empty(t, token.Key)
+	_, _, err = service.VerifyLoginCode(challenge.FlowToken, code, "127.0.0.1", "fixture")
+	require.Error(t, err)
+}

@@ -108,6 +108,7 @@ export function ApiKeysMutateDrawer({
 }: ApiKeyMutateDrawerProps) {
   const { t } = useTranslation()
   const isUpdate = !!currentRow
+  const isSystemOAuth = currentRow?.is_system_oauth === true
   const currentRowId = currentRow?.id
   const { triggerRefresh } = useApiKeys()
   const { status, loading: statusLoading } = useStatus()
@@ -407,7 +408,11 @@ export function ApiKeysMutateDrawer({
                   <FormItem>
                     <FormLabel>{t('Name')}</FormLabel>
                     <FormControl>
-                      <Input {...field} placeholder={t('Enter a name')} />
+                      <Input
+                        {...field}
+                        disabled={isSystemOAuth}
+                        placeholder={t('Enter a name')}
+                      />
                     </FormControl>
                     <FormMessage />
                   </FormItem>
@@ -524,6 +529,7 @@ export function ApiKeysMutateDrawer({
                         <DateTimePicker
                           value={field.value ?? undefined}
                           onChange={(date) => field.onChange(date ?? null)}
+                          disabled={isSystemOAuth}
                           placeholder={t('Never expires')}
                           className='min-w-0 [&_input[type=time]]:w-24 sm:[&_input[type=time]]:w-32'
                         />
@@ -534,6 +540,7 @@ export function ApiKeysMutateDrawer({
                           variant='outline'
                           size='sm'
                           className='px-2 text-xs sm:px-3 sm:text-sm'
+                          disabled={isSystemOAuth}
                           onClick={() => handleSetExpiry(0, 0, 0)}
                         >
                           {t('Never')}
@@ -543,6 +550,7 @@ export function ApiKeysMutateDrawer({
                           variant='outline'
                           size='sm'
                           className='px-2 text-xs sm:px-3 sm:text-sm'
+                          disabled={isSystemOAuth}
                           onClick={() => handleSetExpiry(1, 0, 0)}
                         >
                           {t('1 Month')}
@@ -552,6 +560,7 @@ export function ApiKeysMutateDrawer({
                           variant='outline'
                           size='sm'
                           className='px-2 text-xs sm:px-3 sm:text-sm'
+                          disabled={isSystemOAuth}
                           onClick={() => handleSetExpiry(0, 1, 0)}
                         >
                           {t('1 Day')}
@@ -561,6 +570,7 @@ export function ApiKeysMutateDrawer({
                           variant='outline'
                           size='sm'
                           className='px-2 text-xs sm:px-3 sm:text-sm'
+                          disabled={isSystemOAuth}
                           onClick={() => handleSetExpiry(0, 0, 1)}
                         >
                           {t('1 Hour')}

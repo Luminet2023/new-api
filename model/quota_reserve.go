@@ -209,7 +209,7 @@ func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, 
 	if unlimited {
 		return true, DecreaseTokenQuota(id, key, quota)
 	}
-	if !common.RedisEnabled {
+	if key == "" || !common.RedisEnabled {
 		return reserveTokenQuotaDB(id, quota)
 	}
 

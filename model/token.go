@@ -11,8 +11,12 @@ import (
 	"gorm.io/gorm"
 )
 
+var ErrSystemOAuthTokenProtected = common.NewMessage("This operation is not available for the system OAuth key")
+
 type Token struct {
 	Id                 int            `json:"id"`
+	OAuthAccountGroup  string         `json:"-" gorm:"-"`
+	OAuthOwnerID       *int           `json:"-" gorm:"column:oauth_owner_id;uniqueIndex"`
 	UserId             int            `json:"user_id" gorm:"index"`
 	Key                string         `json:"key" gorm:"type:varchar(128);uniqueIndex"`
 	Status             int            `json:"status" gorm:"default:1"`
@@ -75,6 +79,10 @@ func MaskTokenKey(key string) string {
 		return key[:2] + "****" + key[len(key)-2:]
 	}
 	return key[:4] + "**********" + key[len(key)-4:]
+}
+
+func (token *Token) IsSystemOAuth() bool {
+	return token.OAuthOwnerID != nil
 }
 
 func (token *Token) GetFullKey() string {
@@ -282,6 +290,9 @@ func GetTokenById(id int) (*Token, error) {
 }
 
 func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
+	if key == "" || strings.EqualFold(key, "oauth") || strings.EqualFold(key, "sk-oauth") {
+		return nil, gorm.ErrRecordNotFound
+	}
 	if !fromDB && common.RedisEnabled {
 		// Try Redis first
 		token, err := cacheGetTokenByKey(key)
@@ -291,7 +302,7 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 		// Don't return error - fall through to DB
 	}
 	token = &Token{}
-	if err = DB.Where(commonKeyCol+" = ?", key).First(token).Error; err != nil {
+	if err = DB.Where(commonKeyCol+" = ? AND oauth_owner_id IS NULL", key).First(token).Error; err != nil {
 		return nil, err
 	}
 	if common.RedisEnabled {
@@ -330,6 +341,9 @@ func (token *Token) SelectUpdate() (err error) {
 }
 
 func (token *Token) Delete() (err error) {
+	if token.IsSystemOAuth() {
+		return ErrSystemOAuthTokenProtected
+	}
 	if cacheErr := invalidateTokenCacheForMutation(token.Key); cacheErr != nil {
 		common.SysLog(common.LogText("failed to invalidate token cache before delete: %s", cacheErr.Error()))
 	}
@@ -383,6 +397,9 @@ func IncreaseTokenQuota(tokenId int, key string, quota int) (err error) {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
 	}
+	if key == "" {
+		return increaseTokenQuota(tokenId, quota)
+	}
 	if common.RedisEnabled {
 		gopool.Go(func() {
 			// 守卫式增量：哈希不存在时跳过，由下次读取从数据库水合，
@@ -414,6 +431,9 @@ func DecreaseTokenQuota(id int, key string, quota int) (err error) {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
 	}
+	if key == "" {
+		return decreaseTokenQuota(id, quota)
+	}
 	if common.RedisEnabled {
 		gopool.Go(func() {
 			if _, err := cacheApplyTokenQuotaDelta(id, key, int64(-quota)); err != nil {
@@ -440,6 +460,12 @@ func decreaseTokenQuota(id int, quota int) (err error) {
 }
 
 // CountUserTokens returns total number of tokens for the given user, used for pagination
+func CountUserManagedTokens(userId int) (int64, error) {
+	var count int64
+	err := DB.Model(&Token{}).Where("user_id = ? AND oauth_owner_id IS NULL", userId).Count(&count).Error
+	return count, err
+}
+
 func CountUserTokens(userId int) (int64, error) {
 	var total int64
 	err := DB.Model(&Token{}).Where("user_id = ?", userId).Count(&total).Error
@@ -459,6 +485,12 @@ func BatchDeleteTokens(ids []int, userId int) (int, error) {
 		tx.Rollback()
 		return 0, err
 	}
+	for _, token := range tokens {
+		if token.IsSystemOAuth() {
+			tx.Rollback()
+			return 0, ErrSystemOAuthTokenProtected
+		}
+	}
 	if err := invalidateTokensCache(tokens); err != nil {
 		common.SysLog(common.LogText("failed to invalidate token cache before batch delete: %s", err.Error()))
 	}
@@ -477,7 +509,7 @@ func BatchDeleteTokens(ids []int, userId int) (int, error) {
 
 func GetTokenKeysByIds(ids []int, userId int) ([]Token, error) {
 	var tokens []Token
-	err := DB.Select("id", commonKeyCol).
+	err := DB.Select("Id", "Key", "OAuthOwnerID").
 		Where("user_id = ? AND id IN (?)", userId, ids).
 		Find(&tokens).Error
 	return tokens, err

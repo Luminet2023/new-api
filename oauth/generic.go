@@ -74,6 +74,10 @@ func NewGenericOAuthProvider(config *model.CustomOAuthProvider) *GenericOAuthPro
 	return &GenericOAuthProvider{config: config}
 }
 
+func (p *GenericOAuthProvider) GetClientID() string {
+	return p.config.ClientId
+}
+
 func (p *GenericOAuthProvider) GetName() string {
 	return p.config.Name
 }

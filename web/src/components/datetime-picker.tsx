@@ -43,6 +43,7 @@ const calendarLocales = {
 } as const
 
 interface DateTimePickerProps {
+  disabled?: boolean
   value?: Date
   onChange?: (date: Date | undefined) => void
   placeholder?: string
@@ -50,6 +51,7 @@ interface DateTimePickerProps {
 }
 
 export function DateTimePicker({
+  disabled,
   value,
   onChange,
   placeholder,
@@ -115,11 +117,12 @@ export function DateTimePicker({
 
   return (
     <div className={cn('flex gap-2', className)}>
-      <Popover open={open} onOpenChange={setOpen}>
+      <Popover open={open && !disabled} onOpenChange={setOpen}>
         <PopoverTrigger
           render={
             <Button
               variant='outline'
+              disabled={disabled}
               className={cn(
                 'flex-1 justify-between font-normal',
                 !date && 'text-muted-foreground'
@@ -151,7 +154,7 @@ export function DateTimePicker({
         aria-label={t('Time')}
         onChange={handleTimeChange}
         className='w-32 appearance-none [&::-webkit-calendar-picker-indicator]:hidden [&::-webkit-calendar-picker-indicator]:appearance-none'
-        disabled={!date}
+        disabled={disabled || !date}
       />
       {date && (
         <Button
@@ -159,6 +162,7 @@ export function DateTimePicker({
           variant='outline'
           size='icon'
           onClick={handleClear}
+          disabled={disabled}
           className='shrink-0'
           aria-label='Clear'
         >
