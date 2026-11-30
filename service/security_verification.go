@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
 	"strings"
@@ -61,6 +62,7 @@ var (
 	ErrVerificationLocked         = errors.New("Two-factor authentication is temporarily locked.")
 	ErrVerificationFlowRequired   = errors.New("This verification method requires its dedicated verification flow.")
 	ErrVerificationContextInvalid = errors.New("The action details are invalid.")
+	ErrModelOAuthSettingsInvalid  = errors.New("OAuth model access settings are invalid")
 	ErrVerificationForbidden      = errors.New("You do not have permission to perform this action.")
 )
 
@@ -230,8 +232,8 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 		normalized = context
 	case VerificationScopeModelOAuthUpdate:
 		var context ModelOAuthUpdateContext
-		if common.Unmarshal(operation.Context, &context) != nil || len(fields) < 1 || len(fields) > 2 ||
-			len(fields["settings"]) == 0 || ValidateModelOAuthSettings(context.Settings) != nil {
+		if len(fields) > 2 || common.GetJsonType(fields["settings"]) != "object" ||
+			common.Unmarshal(operation.Context, &context) != nil {
 			return VerificationBinding{}, ErrVerificationContextInvalid
 		}
 		if len(fields) == 2 {
@@ -239,6 +241,9 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 			if err != nil || len(hash) != sha256.Size || context.WebhookSecretSHA256 != strings.ToLower(context.WebhookSecretSHA256) {
 				return VerificationBinding{}, ErrVerificationContextInvalid
 			}
+		}
+		if err := ValidateModelOAuthSettings(context.Settings); err != nil {
+			return VerificationBinding{}, fmt.Errorf("%w: %w", ErrModelOAuthSettingsInvalid, err)
 		}
 		if context.Settings.ApprovedClientIDs == nil {
 			context.Settings.ApprovedClientIDs = []string{}

@@ -98,6 +98,58 @@ func TestModelOAuthSystemKeyManagementAndReadIsolation(t *testing.T) {
 	assert.NotContains(t, response.Body.String(), "ordinary-logged-model")
 }
 
+func TestModelOAuthSettingsVerification(t *testing.T) {
+	user, identity := setupSecurityEnrollmentTest(t)
+	require.NoError(t, model.DB.Model(user).Update("role", common.RoleRootUser).Error)
+	require.NoError(t, model.PublishUserAuthCache(user.Id))
+	previousOptions := common.OptionMap
+	common.OptionMap = make(map[string]string)
+	t.Cleanup(func() { common.OptionMap = previousOptions })
+
+	for _, test := range []struct{ name, context, code, message string }{
+		{"malformed context", `{"settings":null}`, "SECURITY_CONTEXT_INVALID", "The action details are invalid."},
+		{"missing issuer and approved clients", `{"settings":{"enabled":true,"audience":"new-api","revocation_ttl_seconds":330}}`, "MODEL_OAUTH_SETTINGS_INVALID", "Configure the issuer, audience and approved clients before enabling OAuth model access"},
+		{"invalid issuer", `{"settings":{"issuer":"https://issuer.example","revocation_ttl_seconds":330}}`, "MODEL_OAUTH_SETTINGS_INVALID", "Enter a Keycloak realm issuer URL"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			body := `{"method":"password","scope":"admin.model_oauth.update","context":` + test.context + `}`
+			response := securityEnrollmentRequest(http.MethodPost, "/api/verify", body, "", identity, UniversalVerify)
+			assert.Equal(t, http.StatusBadRequest, response.Code)
+			var result securityEnrollmentResponse
+			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+			assert.False(t, result.Success)
+			assert.Equal(t, test.code, result.Code)
+			assert.Equal(t, test.message, result.Message)
+			assert.Equal(t, test.message, result.MessageKey)
+			assert.Empty(t, result.Data)
+		})
+	}
+
+	const settings = `{"enabled":false,"issuer":"https://issuer.example/realms/test","audience":"new-api","jwks_url":"","approved_client_ids":[],"revocation_ttl_seconds":330}`
+	request := `{"method":"password","password":"enrollment-password","scope":"admin.model_oauth.update","context":{"settings":` + settings + `}}`
+	response := securityEnrollmentRequest(http.MethodPost, "/api/verify", request, "", identity, UniversalVerify)
+	var result securityEnrollmentResponse
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success, result.Code)
+	var proof service.SecurityProof
+	require.NoError(t, common.Unmarshal(result.Data, &proof))
+	require.NotEmpty(t, proof.ProofToken)
+
+	const path = "/api/option/model_oauth"
+	changed := `{"issuer":"https://issuer.example/realms/other","audience":"new-api","revocation_ttl_seconds":330}`
+	response = securityEnrollmentRequest(http.MethodPatch, path, changed, proof.ProofToken, identity, UpdateModelOAuthSettings)
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	assert.Contains(t, response.Body.String(), `"code":"SECURITY_PROOF_CONTEXT_MISMATCH"`)
+
+	response = securityEnrollmentRequest(http.MethodPatch, path, settings, proof.ProofToken, identity, UpdateModelOAuthSettings)
+	assert.Equal(t, http.StatusOK, response.Code)
+	require.True(t, decodeAPIResponse(t, response).Success)
+
+	response = securityEnrollmentRequest(http.MethodPatch, path, settings, proof.ProofToken, identity, UpdateModelOAuthSettings)
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	assert.Contains(t, response.Body.String(), `"code":"SECURITY_PROOF_CONSUMED"`)
+}
+
 func TestModelOAuthWebhookRevokesOnlyTheSignedEventTarget(t *testing.T) {
 	db := setupTokenControllerTestDB(t)
 	require.NoError(t, db.AutoMigrate(&model.Option{}))
