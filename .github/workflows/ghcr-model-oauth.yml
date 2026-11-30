@@ -3,17 +3,18 @@ name: Publish model OAuth image to GHCR
 on:
   push:
     branches: [codex/model-oauth]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 env:
   IMAGE: ghcr.io/luminet2023/new-api
-  VERSION: oauth-models-${{ github.sha }}
+  VERSION: ${{ github.ref == 'refs/heads/main' && 'main' || 'oauth-models' }}-${{ github.sha }}
 
 jobs:
   ci:
-    if: github.repository == 'Luminet2023/new-api'
+    if: github.repository == 'Luminet2023/new-api' && (github.event_name == 'push' || github.ref == 'refs/heads/main')
     uses: ./.github/workflows/ci.yml
 
   build:
