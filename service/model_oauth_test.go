@@ -125,7 +125,7 @@ func TestModelOAuthAccessTokenAuthorization(t *testing.T) {
 	require.ErrorIs(t, err, model.ErrTokenInvalid)
 	raw := signed(claims, "first", private)
 	_, _, err = AuthenticateModelOAuth(ctx, config, raw, ModelOAuthReadScope)
-	require.ErrorIs(t, err, model.ErrTokenInvalid, "a stored sub alone does not prove the issuer")
+	require.ErrorIs(t, err, model.ErrModelOAuthBindingRequired, "a stored sub alone does not prove the issuer")
 	require.NoError(t, model.DB.Transaction(func(tx *gorm.DB) error {
 		return model.ConfirmModelOAuthBindingWithTx(tx, user.Id, proof)
 	}))
@@ -152,7 +152,7 @@ func TestModelOAuthAccessTokenAuthorization(t *testing.T) {
 		{"expired", "exp", now.Add(-time.Minute).Unix(), model.ErrTokenInvalid},
 		{"expiration is strict", "exp", now.Unix(), model.ErrTokenInvalid},
 		{"missing session", "sid", "", model.ErrTokenInvalid},
-		{"unknown user", "sub", "no-account", model.ErrTokenInvalid},
+		{"unknown user", "sub", "no-account", model.ErrModelOAuthBindingRequired},
 		{"no scope", "scope", "", ErrModelOAuthScope},
 		{"request scope cannot list models", "scope", ModelOAuthRequestScope, ErrModelOAuthScope},
 		{"wildcard scope", "scope", "model.*", ErrModelOAuthScope},
@@ -240,6 +240,10 @@ func TestModelOAuthAccessTokenAuthorization(t *testing.T) {
 	common.RDB = redisB
 	_, err = authorizeModelOAuthClaims(ctx, config, verified, ModelOAuthRequestScope)
 	require.ErrorIs(t, err, model.ErrTokenInvalid)
+	unbound := maps.Clone(claims)
+	unbound["sub"] = "no-account"
+	_, _, err = AuthenticateModelOAuth(ctx, config, signed(unbound, "second", secondPrivate), ModelOAuthRequestScope)
+	require.ErrorIs(t, err, model.ErrTokenInvalid, "a revoked token never gets a binding prompt")
 
 	claims["iat"] = logoutClaims["iat"]
 	_, _, err = AuthenticateModelOAuth(ctx, config, signed(claims, "second", secondPrivate), ModelOAuthRequestScope)

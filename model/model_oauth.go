@@ -19,7 +19,10 @@ const ModelOAuthOptionKey = "model_oauth.config_secret"
 
 const ModelOAuthClockSkewSeconds = 30
 
-var ErrModelOAuthRevocationUnavailable = errors.New("OAuth revocation store unavailable")
+var (
+	ErrModelOAuthBindingRequired       = errors.New("OAuth account binding required")
+	ErrModelOAuthRevocationUnavailable = errors.New("OAuth revocation store unavailable")
+)
 
 type ModelOAuthSettings struct {
 	Enabled              bool     `json:"enabled"`
@@ -175,7 +178,7 @@ func GetModelOAuthToken(ctx context.Context, issuer, subject string, issuedAt in
 		owner = user
 	}
 	if owner.Id == 0 {
-		return nil, ErrTokenInvalid
+		return nil, ErrModelOAuthBindingRequired
 	}
 	var token Token
 	if err := tx.Where("user_id = ? AND oauth_owner_id = ?", owner.Id, owner.Id).First(&token).Error; err != nil {

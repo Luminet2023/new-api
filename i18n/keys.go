@@ -10,6 +10,7 @@ const (
 	MsgAuthUserBanned              = "auth.user_banned"
 	MsgTokenGetInfoFailed          = "token.get_info_failed"
 	MsgTokenInvalid                = "token.invalid"
+	MsgModelOAuthBindingRequired   = "model_oauth.binding_required"
 	MsgModelOAuthInsufficientScope = "model_oauth.insufficient_scope"
 	MsgModelOAuthUnavailable       = "model_oauth.unavailable"
 	MsgTokenNotProvided            = "token.not_provided"
