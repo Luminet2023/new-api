@@ -176,6 +176,7 @@ func TestModelOAuthAccessTokenAuthorization(t *testing.T) {
 	_, _, err = AuthenticateModelOAuth(ctx, config, signed(claims, "first", secondPrivate), ModelOAuthReadScope)
 	require.ErrorIs(t, err, model.ErrTokenInvalid)
 	claims["scope"] = ModelOAuthReadScope + " " + ModelOAuthRequestScope
+	claims["iat"] = now.Add(-2 * time.Second).Unix()
 	publishRotation.Store(true)
 	modelOAuthKeys.mu.Lock()
 	modelOAuthKeys.lastAttempt = now.Add(-time.Minute)
@@ -188,7 +189,7 @@ func TestModelOAuthAccessTokenAuthorization(t *testing.T) {
 	const logoutEvent = "http://schemas.openid.net/event/backchannel-logout"
 	logoutClaims := jwt.MapClaims{
 		"iss": issuer, "sub": "subject-1", "sid": "session-1", "aud": "app",
-		"iat": now.Unix(), "exp": now.Add(2 * time.Minute).Unix(), "jti": "event-1",
+		"iat": now.Add(-time.Second).Unix(), "exp": now.Add(2 * time.Minute).Unix(), "jti": "event-1",
 		"events": map[string]any{logoutEvent: map[string]any{}},
 	}
 	signLogout := func(payload jwt.MapClaims, typ string, key ed25519.PrivateKey) string {
@@ -239,6 +240,24 @@ func TestModelOAuthAccessTokenAuthorization(t *testing.T) {
 	common.RDB = redisB
 	_, err = authorizeModelOAuthClaims(ctx, config, verified, ModelOAuthRequestScope)
 	require.ErrorIs(t, err, model.ErrTokenInvalid)
+
+	claims["iat"] = logoutClaims["iat"]
+	_, _, err = AuthenticateModelOAuth(ctx, config, signed(claims, "second", secondPrivate), ModelOAuthRequestScope)
+	require.ErrorIs(t, err, model.ErrTokenInvalid, "a token issued in the logout second is revoked")
+
+	claims["iat"] = now.Unix()
+	reauthorized := signed(claims, "second", secondPrivate)
+	require.NoError(t, LogoutModelOAuthSession(ctx, config, logout))
+	_, _, err = AuthenticateModelOAuth(ctx, config, reauthorized, ModelOAuthRequestScope)
+	require.NoError(t, err, "a token issued after logout may reuse the same sid")
+
+	laterLogout := maps.Clone(logoutClaims)
+	laterLogout["iat"], laterLogout["jti"] = now.Unix(), "later-event"
+	require.NoError(t, LogoutModelOAuthSession(ctx, config, signLogout(laterLogout, "logout+jwt", secondPrivate)))
+	require.NoError(t, LogoutModelOAuthSession(ctx, config, logout))
+	_, _, err = AuthenticateModelOAuth(ctx, config, reauthorized, ModelOAuthRequestScope)
+	require.ErrorIs(t, err, model.ErrTokenInvalid, "an older notification cannot roll back the cutoff")
+
 	claims["azp"] = "other-app"
 	_, _, err = AuthenticateModelOAuth(ctx, config, signed(claims, "second", secondPrivate), ModelOAuthRequestScope)
 	require.NoError(t, err, "a logout for app must not revoke other-app")

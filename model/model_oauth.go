@@ -299,8 +299,8 @@ func CheckModelOAuthRevocation(ctx context.Context, issuer, clientID, subject, s
 	if !common.RedisEnabled || common.RDB == nil {
 		return ErrModelOAuthRevocationUnavailable
 	}
-	// Honor existing issuer-wide revocations until expiry, including user
-	// cutoffs written by local account security operations.
+	// Session and user records store issuance cutoffs, including issuer-wide
+	// records from older versions and local account security operations.
 	values, err := common.RDB.MGet(ctx,
 		"model-oauth:revoked:"+modelOAuthClientRevocationDigest(issuer, clientID, "sid", sid),
 		"model-oauth:revoked:"+modelOAuthDigest(issuer, "sid", sid),
@@ -310,10 +310,7 @@ func CheckModelOAuthRevocation(ctx context.Context, issuer, clientID, subject, s
 	if err != nil {
 		return ErrModelOAuthRevocationUnavailable
 	}
-	if values[0] != nil || values[1] != nil {
-		return ErrTokenInvalid
-	}
-	for _, value := range values[2:] {
+	for _, value := range values {
 		if value, ok := value.(string); ok {
 			cutoff, err := strconv.ParseInt(value, 10, 64)
 			if err != nil {
