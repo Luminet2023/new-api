@@ -28,6 +28,8 @@ const (
 	ModelOAuthReadScope    = "model.read"
 	ModelOAuthRequestScope = "model.request"
 	modelOAuthClockSkew    = model.ModelOAuthClockSkewSeconds * time.Second
+	modelOAuthLogoutEvent  = "http://schemas.openid.net/event/backchannel-logout"
+	maxModelOAuthJWTSize   = 16384
 )
 
 var (
@@ -100,7 +102,7 @@ func RecheckModelOAuthOperation(c *gin.Context) error {
 	return nil
 }
 
-func AuthenticateModelOAuth(ctx context.Context, config model.ModelOAuthConfig, raw, scope string) (*model.Token, *ModelOAuthClaims, error) {
+func AuthenticateModelOAuth(ctx context.Context, config model.ModelOAuthSettings, raw, scope string) (*model.Token, *ModelOAuthClaims, error) {
 	claims, err := verifyModelOAuthJWT(ctx, config, raw)
 	if err != nil {
 		return nil, nil, err
@@ -109,7 +111,7 @@ func AuthenticateModelOAuth(ctx context.Context, config model.ModelOAuthConfig, 
 	return token, claims, err
 }
 
-func authorizeModelOAuthClaims(ctx context.Context, config model.ModelOAuthConfig, claims *ModelOAuthClaims, scope string) (*model.Token, error) {
+func authorizeModelOAuthClaims(ctx context.Context, config model.ModelOAuthSettings, claims *ModelOAuthClaims, scope string) (*model.Token, error) {
 	now := time.Now()
 	if !config.Enabled || claims.Issuer != config.Issuer || claims.SessionID == "" ||
 		!claims.ExpiresAt.After(now) ||
@@ -117,7 +119,7 @@ func authorizeModelOAuthClaims(ctx context.Context, config model.ModelOAuthConfi
 		!slices.Contains(claims.Audience, config.Audience) || !slices.Contains(config.ApprovedClientIDs, claims.ClientID) {
 		return nil, model.ErrTokenInvalid
 	}
-	if err := model.CheckModelOAuthRevocation(ctx, claims.Issuer, claims.Subject, claims.SessionID, claims.IssuedAt.Unix()); err != nil {
+	if err := model.CheckModelOAuthRevocation(ctx, claims.Issuer, claims.ClientID, claims.Subject, claims.SessionID, claims.IssuedAt.Unix()); err != nil {
 		return nil, err
 	}
 	token, err := model.GetModelOAuthToken(ctx, claims.Issuer, claims.Subject, claims.IssuedAt.Unix())
@@ -137,7 +139,7 @@ func authorizeModelOAuthClaims(ctx context.Context, config model.ModelOAuthConfi
 // existing OAuth callback, for that web client's azp and userinfo subject. Its
 // token need not have the separate audience or scopes used by model clients.
 func VerifyModelOAuthBinding(ctx context.Context, raw, subject, clientID string, providerID int) (model.ModelOAuthIdentity, error) {
-	if !model.ModelOAuthConfigured() || strings.Count(raw, ".") != 2 || len(raw) > 16384 {
+	if !model.ModelOAuthConfigured() || strings.Count(raw, ".") != 2 || len(raw) > maxModelOAuthJWTSize {
 		return model.ModelOAuthIdentity{}, nil
 	}
 	config, err := model.GetModelOAuthConfig(ctx)
@@ -164,26 +166,14 @@ var modelOAuthJWTParser = jwt.NewParser(
 	jwt.WithStrictDecoding(),
 )
 
-func verifyModelOAuthJWT(ctx context.Context, config model.ModelOAuthConfig, raw string) (*ModelOAuthClaims, error) {
-	if len(raw) > 16384 {
+func verifyModelOAuthJWT(ctx context.Context, config model.ModelOAuthSettings, raw string) (*ModelOAuthClaims, error) {
+	if len(raw) > maxModelOAuthJWTSize {
 		return nil, model.ErrTokenInvalid
 	}
 	var claims ModelOAuthClaims
-	var keyErr error
-	_, err := modelOAuthJWTParser.ParseWithClaims(raw, &claims, func(token *jwt.Token) (any, error) {
-		kid, _ := token.Header["kid"].(string)
-		typ, _ := token.Header["typ"].(string)
-		if kid == "" || len(kid) > 256 || typ != "JWT" && typ != "at+jwt" ||
-			token.Header["crit"] != nil || token.Header["jku"] != nil ||
-			token.Header["x5u"] != nil || token.Header["jwk"] != nil || token.Header["b64"] != nil {
-			return nil, model.ErrTokenInvalid
-		}
-		key, err := modelOAuthKeys.key(ctx, config, kid, token.Method.Alg())
-		keyErr = err
-		return key, err
-	})
-	if errors.Is(keyErr, ErrModelOAuthUnavailable) {
-		return nil, keyErr
+	err := parseModelOAuthJWT(ctx, config, raw, &claims, "JWT", "at+jwt")
+	if errors.Is(err, ErrModelOAuthUnavailable) {
+		return nil, err
 	}
 	if err != nil || claims.Type != "Bearer" || claims.Confirmation != nil || claims.Issuer != config.Issuer ||
 		!ValidModelOAuthID(claims.Subject) || !ValidModelOAuthID(claims.ClientID) ||
@@ -194,6 +184,64 @@ func verifyModelOAuthJWT(ctx context.Context, config model.ModelOAuthConfig, raw
 	return &claims, nil
 }
 
+type modelOAuthLogoutClaims struct {
+	jwt.RegisteredClaims
+	SessionID string                       `json:"sid"`
+	Events    map[string]common.RawMessage `json:"events"`
+	Nonce     common.RawMessage            `json:"nonce"`
+}
+
+// LogoutModelOAuthSession accepts the IdP's Logout Token for one approved
+// OAuth client, using that client's ID as audience instead of the API audience.
+func LogoutModelOAuthSession(ctx context.Context, config model.ModelOAuthSettings, raw string) error {
+	if len(raw) > maxModelOAuthJWTSize {
+		return model.ErrTokenInvalid
+	}
+	var claims modelOAuthLogoutClaims
+	err := parseModelOAuthJWT(ctx, config, raw, &claims, "logout+jwt")
+	if errors.Is(err, ErrModelOAuthUnavailable) {
+		return err
+	}
+	if err != nil || claims.Issuer != config.Issuer ||
+		len(claims.Audience) != 1 || !slices.Contains(config.ApprovedClientIDs, claims.Audience[0]) ||
+		claims.IssuedAt == nil || claims.IssuedAt.Unix() <= 0 || !claims.IssuedAt.Before(claims.ExpiresAt.Time) ||
+		!claims.ExpiresAt.After(time.Now()) || claims.ID == "" ||
+		claims.Nonce != nil || common.GetJsonType(claims.Events[modelOAuthLogoutEvent]) != "object" {
+		return model.ErrTokenInvalid
+	}
+	kind, target := "sid", claims.SessionID
+	if target == "" {
+		kind, target = "sub", claims.Subject
+	}
+	if !ValidModelOAuthID(target) {
+		return model.ErrTokenInvalid
+	}
+	// The signed issuance time fixes the cutoff and expiry, so retries cannot
+	// extend revocation or invalidate a newer session.
+	return model.RevokeModelOAuthClientSession(ctx, claims.Issuer, claims.Audience[0], kind, target,
+		claims.IssuedAt.Unix(), config.RevocationTTLSeconds)
+}
+
+func parseModelOAuthJWT(ctx context.Context, config model.ModelOAuthSettings, raw string, claims jwt.Claims, tokenTypes ...string) error {
+	var keyErr error
+	_, err := modelOAuthJWTParser.ParseWithClaims(raw, claims, func(token *jwt.Token) (any, error) {
+		kid, _ := token.Header["kid"].(string)
+		typ, _ := token.Header["typ"].(string)
+		if kid == "" || len(kid) > 256 || !slices.Contains(tokenTypes, typ) ||
+			token.Header["crit"] != nil || token.Header["jku"] != nil ||
+			token.Header["x5u"] != nil || token.Header["jwk"] != nil || token.Header["b64"] != nil {
+			return nil, model.ErrTokenInvalid
+		}
+		key, err := modelOAuthKeys.key(ctx, config, kid, token.Method.Alg())
+		keyErr = err
+		return key, err
+	})
+	if errors.Is(keyErr, ErrModelOAuthUnavailable) {
+		return keyErr
+	}
+	return err
+}
+
 func ValidModelOAuthID(id string) bool {
 	return id != "" && len(id) <= 256 && !strings.ContainsFunc(id, func(r rune) bool {
 		return r <= ' ' || r == 127 || r == '/'
@@ -202,7 +250,7 @@ func ValidModelOAuthID(id string) bool {
 
 func ValidateModelOAuthSettings(settings model.ModelOAuthSettings) error {
 	if settings.Issuer != "" {
-		if _, err := ModelOAuthRealm(settings.Issuer); err != nil {
+		if err := validateModelOAuthRealmIssuer(settings.Issuer); err != nil {
 			return err
 		}
 	}
@@ -233,10 +281,7 @@ func ValidateModelOAuthSettings(settings model.ModelOAuthSettings) error {
 	return nil
 }
 
-func ValidateModelOAuthRuntime(ctx context.Context, config model.ModelOAuthConfig) error {
-	if config.WebhookSecret == "" {
-		return common.NewMessage("Set a webhook secret before enabling OAuth model access")
-	}
+func ValidateModelOAuthRuntime(ctx context.Context, config model.ModelOAuthSettings) error {
 	if !common.RedisEnabled || common.RDB == nil || common.RDB.Ping(ctx).Err() != nil {
 		return common.NewMessage("Shared Redis is required for OAuth model access")
 	}
@@ -246,17 +291,17 @@ func ValidateModelOAuthRuntime(ctx context.Context, config model.ModelOAuthConfi
 	return nil
 }
 
-func ModelOAuthRealm(issuer string) (string, error) {
+func validateModelOAuthRealmIssuer(issuer string) error {
 	parsed, err := modelOAuthHTTPSURL(issuer)
 	if err != nil {
-		return "", err
+		return err
 	}
 	parts := strings.Split(parsed.Path, "/")
 	if len(parts) < 3 || parts[len(parts)-2] != "realms" || !ValidModelOAuthID(parts[len(parts)-1]) ||
 		strings.HasSuffix(issuer, "/") || parsed.RawPath != "" {
-		return "", common.NewMessage("Enter a Keycloak realm issuer URL")
+		return common.NewMessage("Enter a Keycloak realm issuer URL")
 	}
-	return parts[len(parts)-1], nil
+	return nil
 }
 
 func modelOAuthHTTPSURL(raw string) (*url.URL, error) {
@@ -284,7 +329,7 @@ type modelOAuthKeyCache struct {
 
 var modelOAuthKeys modelOAuthKeyCache
 
-func (cache *modelOAuthKeyCache) key(ctx context.Context, config model.ModelOAuthConfig, kid, alg string) (any, error) {
+func (cache *modelOAuthKeyCache) key(ctx context.Context, config model.ModelOAuthSettings, kid, alg string) (any, error) {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	now := time.Now()
@@ -349,7 +394,7 @@ func readModelOAuthMetadata(ctx context.Context, address string, target any) err
 	return common.Unmarshal(body, target)
 }
 
-func loadModelOAuthKeys(ctx context.Context, config model.ModelOAuthConfig) (map[string]modelOAuthSigningKey, error) {
+func loadModelOAuthKeys(ctx context.Context, config model.ModelOAuthSettings) (map[string]modelOAuthSigningKey, error) {
 	issuer, err := modelOAuthHTTPSURL(config.Issuer)
 	if err != nil {
 		return nil, err

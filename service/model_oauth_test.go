@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -79,10 +80,12 @@ func TestModelOAuthAccessTokenAuthorization(t *testing.T) {
 	previousHTTP := modelOAuthMetadataClient
 	modelOAuthMetadataClient = upstream.Client()
 	t.Cleanup(func() { modelOAuthMetadataClient = previousHTTP })
-	config := model.ModelOAuthConfig{ModelOAuthSettings: model.ModelOAuthSettings{
-		Enabled: true, Issuer: issuer, Audience: "model-gateway", ApprovedClientIDs: []string{"app"},
+	config := model.ModelOAuthSettings{
+		Enabled: true, Issuer: issuer, Audience: "model-gateway", ApprovedClientIDs: []string{"app", "other-app"},
 		RevocationTTLSeconds: 330,
-	}}
+	}
+	require.NoError(t, ValidateModelOAuthRuntime(ctx, config))
+	discoveryRequests.Store(0)
 	encodedConfig, err := common.Marshal(config)
 	require.NoError(t, err)
 	require.NoError(t, model.DB.Create(&model.Option{Key: model.ModelOAuthOptionKey, Value: string(encodedConfig)}).Error)
@@ -150,6 +153,8 @@ func TestModelOAuthAccessTokenAuthorization(t *testing.T) {
 		{"expiration is strict", "exp", now.Unix(), model.ErrTokenInvalid},
 		{"missing session", "sid", "", model.ErrTokenInvalid},
 		{"unknown user", "sub", "no-account", model.ErrTokenInvalid},
+		{"no scope", "scope", "", ErrModelOAuthScope},
+		{"request scope cannot list models", "scope", ModelOAuthRequestScope, ErrModelOAuthScope},
 		{"wildcard scope", "scope", "model.*", ErrModelOAuthScope},
 		{"future token", "iat", now.Add(2 * time.Minute).Unix(), model.ErrTokenInvalid},
 	} {
@@ -180,15 +185,80 @@ func TestModelOAuthAccessTokenAuthorization(t *testing.T) {
 	require.NoError(t, err)
 	assert.EqualValues(t, 2, discoveryRequests.Load())
 
+	const logoutEvent = "http://schemas.openid.net/event/backchannel-logout"
+	logoutClaims := jwt.MapClaims{
+		"iss": issuer, "sub": "subject-1", "sid": "session-1", "aud": "app",
+		"iat": now.Unix(), "exp": now.Add(2 * time.Minute).Unix(), "jti": "event-1",
+		"events": map[string]any{logoutEvent: map[string]any{}},
+	}
+	signLogout := func(payload jwt.MapClaims, typ string, key ed25519.PrivateKey) string {
+		t.Helper()
+		token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, payload)
+		token.Header["kid"], token.Header["typ"] = "second", typ
+		raw, err := token.SignedString(key)
+		require.NoError(t, err)
+		return raw
+	}
+	for _, test := range []struct {
+		name, claim string
+		value       any
+	}{
+		{"resource audience is not the client", "aud", config.Audience},
+		{"extra audience", "aud", []string{"app", "unrelated"}},
+		{"wrong issuer", "iss", "https://example.com/realms/test"},
+		{"expired", "exp", now.Add(-time.Second).Unix()},
+		{"missing iat", "iat", nil},
+		{"missing jti", "jti", ""},
+		{"future issuance", "iat", now.Add(time.Minute).Unix()},
+		{"nonce is forbidden even when null", "nonce", nil},
+		{"missing logout event", "events", map[string]any{}},
+		{"event must be an object", "events", map[string]any{logoutEvent: true}},
+		{"malformed session ID", "sid", "not/a/session"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			payload := maps.Clone(logoutClaims)
+			payload[test.claim] = test.value
+			require.ErrorIs(t, LogoutModelOAuthSession(ctx, config, signLogout(payload, "logout+jwt", secondPrivate)), model.ErrTokenInvalid)
+		})
+	}
+	require.ErrorIs(t, LogoutModelOAuthSession(ctx, config, rotated), model.ErrTokenInvalid)
+	require.ErrorIs(t, LogoutModelOAuthSession(ctx, config, signLogout(logoutClaims, "JWT", secondPrivate)), model.ErrTokenInvalid)
+	require.ErrorIs(t, LogoutModelOAuthSession(ctx, config, signLogout(logoutClaims, "logout+jwt", private)), model.ErrTokenInvalid)
+	missingTarget := maps.Clone(logoutClaims)
+	delete(missingTarget, "sid")
+	delete(missingTarget, "sub")
+	require.ErrorIs(t, LogoutModelOAuthSession(ctx, config, signLogout(missingTarget, "logout+jwt", secondPrivate)), model.ErrTokenInvalid)
+	_, _, err = AuthenticateModelOAuth(ctx, config, rotated, ModelOAuthRequestScope)
+	require.NoError(t, err, "rejected logout tokens must not revoke an access token")
+
+	logout := signLogout(logoutClaims, "logout+jwt", secondPrivate)
+	_, _, err = AuthenticateModelOAuth(ctx, config, logout, ModelOAuthReadScope)
+	require.ErrorIs(t, err, model.ErrTokenInvalid)
+	require.NoError(t, LogoutModelOAuthSession(ctx, config, logout))
 	// Independent Redis clients observe the same revocation immediately.
-	require.NoError(t, model.WriteModelOAuthRevocation(ctx, issuer, "sid", "session-1", now.Unix(), 330))
 	common.RDB = redisB
 	_, err = authorizeModelOAuthClaims(ctx, config, verified, ModelOAuthRequestScope)
 	require.ErrorIs(t, err, model.ErrTokenInvalid)
-	claims["sid"] = "another-session"
+	claims["azp"] = "other-app"
 	_, _, err = AuthenticateModelOAuth(ctx, config, signed(claims, "second", secondPrivate), ModelOAuthRequestScope)
-	require.NoError(t, err)
+	require.NoError(t, err, "a logout for app must not revoke other-app")
+	claims["azp"], claims["sid"] = "app", "another-session"
+	_, _, err = AuthenticateModelOAuth(ctx, config, signed(claims, "second", secondPrivate), ModelOAuthRequestScope)
+	require.NoError(t, err, "a session-specific logout must not revoke another session")
+
+	// Without sid, only tokens issued by the cutoff are revoked for that client.
+	delete(logoutClaims, "sid")
+	logoutClaims["iat"], logoutClaims["jti"] = now.Add(-time.Second).Unix(), "event-2"
+	subjectLogout := signLogout(logoutClaims, "logout+jwt", secondPrivate)
+	require.NoError(t, LogoutModelOAuthSession(ctx, config, subjectLogout))
+	require.NoError(t, LogoutModelOAuthSession(ctx, config, subjectLogout))
+	_, _, err = AuthenticateModelOAuth(ctx, config, signed(claims, "second", secondPrivate), ModelOAuthRequestScope)
+	require.NoError(t, err, "a retry cannot revoke a token issued after the logout")
+	claims["iat"] = logoutClaims["iat"]
+	_, _, err = AuthenticateModelOAuth(ctx, config, signed(claims, "second", secondPrivate), ModelOAuthRequestScope)
+	require.ErrorIs(t, err, model.ErrTokenInvalid)
 	common.RDB = nil
+	require.ErrorIs(t, LogoutModelOAuthSession(ctx, config, logout), model.ErrModelOAuthRevocationUnavailable)
 	_, _, err = AuthenticateModelOAuth(ctx, config, signed(claims, "second", secondPrivate), ModelOAuthRequestScope)
 	require.ErrorIs(t, err, model.ErrModelOAuthRevocationUnavailable)
 }

@@ -57,7 +57,7 @@ func TestModelOAuthStorageAcrossDatabases(t *testing.T) {
 			previousBatch := common.BatchUpdateEnabled
 			DB, common.RedisEnabled, common.BatchUpdateEnabled = db, false, true
 			t.Cleanup(func() { DB, common.RedisEnabled, common.BatchUpdateEnabled = previousDB, previousRedis, previousBatch })
-			tables := []any{&Token{}, &User{}, &UserOAuthBinding{}, &ModelOAuthBinding{}, &ModelOAuthLocalRevocation{}, &Option{}}
+			tables := []any{&Token{}, &User{}, &UserOAuthBinding{}, &ModelOAuthBinding{}, &ModelOAuthLocalRevocation{}, &Option{}, &SystemTask{}}
 			for _, table := range tables {
 				require.False(t, db.Migrator().HasTable(table), "use an empty, disposable OAuth contract database")
 			}
@@ -139,6 +139,25 @@ func TestModelOAuthStorageAcrossDatabases(t *testing.T) {
 				common.OptionMap = previousOptions
 				common.OptionMapRWMutex.Unlock()
 			})
+			// A configuration saved by the webhook release can be read as-is
+			// and no longer persists the shared secret after the next save.
+			const legacy = `{"enabled":true,"issuer":"https://issuer.example/realms/test","audience":"gateway","approved_client_ids":["app"],"revocation_ttl_seconds":630,"webhook_secret":"obsolete-fixture"}`
+			require.NoError(t, db.Create(&Option{Key: ModelOAuthOptionKey, Value: legacy}).Error)
+			config, err := GetModelOAuthConfig(ctx)
+			require.NoError(t, err)
+			assert.True(t, config.Enabled)
+			assert.Equal(t, issuer, config.Issuer)
+			assert.Equal(t, "gateway", config.Audience)
+			assert.Equal(t, []string{"app"}, config.ApprovedClientIDs)
+			assert.EqualValues(t, 630, config.RevocationTTLSeconds)
+			require.NoError(t, SaveModelOAuthConfig(ctx, config))
+			var saved Option
+			require.NoError(t, db.First(&saved, &Option{Key: ModelOAuthOptionKey}).Error)
+			assert.NotContains(t, saved.Value, "webhook_secret")
+			reloaded, err := GetModelOAuthConfig(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, config, reloaded)
+
 			require.NoError(t, DeleteUserOAuthBinding(other.Id, 11))
 			_, err = GetModelOAuthToken(ctx, issuer, "subject-1", iat)
 			require.ErrorIs(t, err, ErrTokenInvalid, "old OAuth tokens stay revoked after an unlink even without Redis")

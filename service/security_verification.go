@@ -2,8 +2,6 @@ package service
 
 import (
 	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -105,8 +103,7 @@ type AdminUserBindingContext struct {
 }
 
 type ModelOAuthUpdateContext struct {
-	Settings            model.ModelOAuthSettings `json:"settings"`
-	WebhookSecretSHA256 string                   `json:"webhook_secret_sha256,omitempty"`
+	Settings model.ModelOAuthSettings `json:"settings"`
 }
 
 type AdminUserCreateContext struct {
@@ -232,15 +229,9 @@ func BindVerificationOperation(operation VerificationOperation) (VerificationBin
 		normalized = context
 	case VerificationScopeModelOAuthUpdate:
 		var context ModelOAuthUpdateContext
-		if len(fields) > 2 || common.GetJsonType(fields["settings"]) != "object" ||
+		if len(fields) != 1 || common.GetJsonType(fields["settings"]) != "object" ||
 			common.Unmarshal(operation.Context, &context) != nil {
 			return VerificationBinding{}, ErrVerificationContextInvalid
-		}
-		if len(fields) == 2 {
-			hash, err := hex.DecodeString(context.WebhookSecretSHA256)
-			if err != nil || len(hash) != sha256.Size || context.WebhookSecretSHA256 != strings.ToLower(context.WebhookSecretSHA256) {
-				return VerificationBinding{}, ErrVerificationContextInvalid
-			}
 		}
 		if err := ValidateModelOAuthSettings(context.Settings); err != nil {
 			return VerificationBinding{}, fmt.Errorf("%w: %w", ErrModelOAuthSettingsInvalid, err)

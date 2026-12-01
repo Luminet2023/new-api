@@ -58,10 +58,12 @@ func tryModelOAuth(c *gin.Context, scope string, relay bool) (*model.Token, bool
 	status := http.StatusUnauthorized
 	message := i18n.MsgTokenInvalid
 	challenge := `Bearer error="invalid_token"`
+	code := types.ErrorCodeAccessDenied
 	switch {
 	case errors.Is(err, service.ErrModelOAuthScope):
 		status = http.StatusForbidden
 		message = i18n.MsgModelOAuthInsufficientScope
+		code = "insufficient_scope"
 		challenge = `Bearer error="insufficient_scope"`
 		if scope != "" {
 			challenge += `, scope="` + scope + `"`
@@ -76,7 +78,7 @@ func tryModelOAuth(c *gin.Context, scope string, relay bool) (*model.Token, bool
 		c.Header("WWW-Authenticate", challenge)
 	}
 	if relay {
-		abortWithOpenAiMessage(c, status, i18n.T(c, message), types.ErrorCodeAccessDenied)
+		abortWithOpenAiMessage(c, status, i18n.T(c, message), code)
 	} else {
 		common.ApiErrorStatus(c, status, errors.New(i18n.T(c, message)))
 		c.Abort()
