@@ -30,21 +30,14 @@ type ModelOAuthSettings struct {
 	RevocationTTLSeconds int64    `json:"revocation_ttl_seconds"`
 }
 
-type ModelOAuthConfig struct {
-	ModelOAuthSettings
-	WebhookSecret string `json:"webhook_secret"`
-}
-
 func ModelOAuthConfigured() bool {
 	common.OptionMapRWMutex.RLock()
 	defer common.OptionMapRWMutex.RUnlock()
 	return common.OptionMap[ModelOAuthOptionKey] != ""
 }
 
-func GetModelOAuthConfig(ctx context.Context) (ModelOAuthConfig, error) {
-	config := ModelOAuthConfig{ModelOAuthSettings: ModelOAuthSettings{
-		Audience: "new-api", RevocationTTLSeconds: 330,
-	}}
+func GetModelOAuthConfig(ctx context.Context) (ModelOAuthSettings, error) {
+	config := ModelOAuthSettings{Audience: "new-api", RevocationTTLSeconds: 330}
 	var option Option
 	err := DB.WithContext(ctx).First(&option, &Option{Key: ModelOAuthOptionKey}).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -59,7 +52,7 @@ func GetModelOAuthConfig(ctx context.Context) (ModelOAuthConfig, error) {
 	return config, nil
 }
 
-func SaveModelOAuthConfig(ctx context.Context, config ModelOAuthConfig) error {
+func SaveModelOAuthConfig(ctx context.Context, config ModelOAuthSettings) error {
 	data, err := common.Marshal(config)
 	if err != nil {
 		return err
@@ -267,8 +260,12 @@ func (revocations modelOAuthLocalRevocationSet) publish() {
 	}
 }
 
-func WriteModelOAuthRevocation(ctx context.Context, issuer, kind, id string, eventTime, ttlSeconds int64) error {
-	return writeModelOAuthRedisRevocation(ctx, modelOAuthDigest(issuer, kind, id), eventTime, eventTime+ttlSeconds)
+func modelOAuthClientRevocationDigest(issuer, clientID, kind, id string) string {
+	return modelOAuthDigest(issuer, "client-"+kind, clientID+"\x00"+id)
+}
+
+func RevokeModelOAuthClientSession(ctx context.Context, issuer, clientID, kind, id string, issuedAt, ttlSeconds int64) error {
+	return writeModelOAuthRedisRevocation(ctx, modelOAuthClientRevocationDigest(issuer, clientID, kind, id), issuedAt, issuedAt+ttlSeconds)
 }
 
 func writeModelOAuthRedisRevocation(ctx context.Context, digest string, cutoff, expiresAt int64) error {
@@ -298,27 +295,33 @@ return redis.call('SET', KEYS[1], ARGV[1], 'PX', ttl)`
 	return nil
 }
 
-func CheckModelOAuthRevocation(ctx context.Context, issuer, subject, sid string, issuedAt int64) error {
+func CheckModelOAuthRevocation(ctx context.Context, issuer, clientID, subject, sid string, issuedAt int64) error {
 	if !common.RedisEnabled || common.RDB == nil {
 		return ErrModelOAuthRevocationUnavailable
 	}
+	// Honor existing issuer-wide revocations until expiry, including user
+	// cutoffs written by local account security operations.
 	values, err := common.RDB.MGet(ctx,
+		"model-oauth:revoked:"+modelOAuthClientRevocationDigest(issuer, clientID, "sid", sid),
 		"model-oauth:revoked:"+modelOAuthDigest(issuer, "sid", sid),
+		"model-oauth:revoked:"+modelOAuthClientRevocationDigest(issuer, clientID, "sub", subject),
 		"model-oauth:revoked:"+modelOAuthDigest(issuer, "sub", subject),
 	).Result()
 	if err != nil {
 		return ErrModelOAuthRevocationUnavailable
 	}
-	if values[0] != nil {
+	if values[0] != nil || values[1] != nil {
 		return ErrTokenInvalid
 	}
-	if value, ok := values[1].(string); ok {
-		cutoff, err := strconv.ParseInt(value, 10, 64)
-		if err != nil {
-			return ErrModelOAuthRevocationUnavailable
-		}
-		if issuedAt <= cutoff {
-			return ErrTokenInvalid
+	for _, value := range values[2:] {
+		if value, ok := value.(string); ok {
+			cutoff, err := strconv.ParseInt(value, 10, 64)
+			if err != nil {
+				return ErrModelOAuthRevocationUnavailable
+			}
+			if issuedAt <= cutoff {
+				return ErrTokenInvalid
+			}
 		}
 	}
 	return nil

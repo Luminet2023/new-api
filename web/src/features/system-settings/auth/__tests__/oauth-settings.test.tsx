@@ -37,6 +37,7 @@ import zh from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
 
 import { SettingsPageProvider } from '../../components/settings-page-context'
+import { ModelOAuthSection } from '../model-oauth-section'
 import { OAuthSection } from '../oauth-section'
 
 const defaults: ComponentProps<typeof OAuthSection>['defaultValues'] = {
@@ -69,7 +70,10 @@ const defaults: ComponentProps<typeof OAuthSection>['defaultValues'] = {
 
 let testI18n: i18n
 
-function Fixture(props: { values?: Partial<typeof defaults> }) {
+function Fixture(props: {
+  values?: Partial<typeof defaults>
+  modelAccess?: boolean
+}) {
   const [container, setContainer] = useState<HTMLDivElement | null>(null)
   const [client] = useState(
     () => new QueryClient({ defaultOptions: { mutations: { retry: false } } })
@@ -80,19 +84,26 @@ function Fixture(props: { values?: Partial<typeof defaults> }) {
       <QueryClientProvider client={client}>
         <div ref={setContainer} />
         <SettingsPageProvider actionsContainer={container}>
-          <OAuthSection
-            defaultValues={{ ...defaults, ...props.values }}
-            serverAddress='https://gateway.example.com'
-          />
+          {props.modelAccess ? (
+            <ModelOAuthSection />
+          ) : (
+            <OAuthSection
+              defaultValues={{ ...defaults, ...props.values }}
+              serverAddress='https://gateway.example.com'
+            />
+          )}
         </SettingsPageProvider>
       </QueryClientProvider>
     </I18nextProvider>
   )
 }
 
-async function renderSettings(values?: Partial<typeof defaults>) {
+async function renderSettings(
+  values?: Partial<typeof defaults>,
+  modelAccess?: boolean
+) {
   const route = createRootRoute({
-    component: () => <Fixture values={values} />,
+    component: () => <Fixture values={values} modelAccess={modelAccess} />,
   })
   const router = createRouter({
     routeTree: route,
@@ -335,5 +346,33 @@ describe('OAuth settings saves', () => {
         value: 'https://provider.example.com/discovery',
       })
     )
+  })
+})
+
+describe('OAuth model access settings', () => {
+  it('shows the Backchannel logout URL without asking for a Webhook secret', async () => {
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: {
+        success: true,
+        data: {
+          enabled: true,
+          issuer: 'https://issuer.example/realms/test',
+          audience: 'new-api',
+          jwks_url: '',
+          approved_client_ids: ['model-client'],
+          revocation_ttl_seconds: 630,
+        },
+      },
+    })
+    await renderSettings(undefined, true)
+
+    const url = `${window.location.origin}/api/oauth/model/backchannel-logout`
+    expect(await screen.findByText(url)).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: 'Copy to clipboard' })
+    ).toBeEnabled()
+    expect(
+      screen.queryByLabelText('New webhook secret')
+    ).not.toBeInTheDocument()
   })
 })

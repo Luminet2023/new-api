@@ -59,7 +59,7 @@ var accessTokenExemptRoutes = []string{
 	"POST /api/user/auth/logout",
 
 	// Signed provider event callbacks.
-	"POST /api/oauth/model/webhook",
+	"POST /api/oauth/model/backchannel-logout",
 
 	// Payment callbacks.
 	"POST /api/stripe/webhook",

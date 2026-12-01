@@ -65,13 +65,15 @@ const schema = z.object({
   jwks_url: z.string().trim(),
   clientIds: z.string(),
   revocation_ttl_seconds: z.number().int().min(60).max(86430),
-  replacementSecret: z.string(),
 })
 type FormValues = z.infer<typeof schema>
-type Settings = ModelOAuthSettings & { webhook_secret_configured: boolean }
-type SettingsResponse = { success: boolean; message?: string; data: Settings }
+type SettingsResponse = {
+  success: boolean
+  message?: string
+  data: ModelOAuthSettings
+}
 
-function toFormValues(settings: Settings): FormValues {
+function toFormValues(settings: ModelOAuthSettings): FormValues {
   return {
     enabled: settings.enabled,
     issuer: settings.issuer,
@@ -79,7 +81,6 @@ function toFormValues(settings: Settings): FormValues {
     jwks_url: settings.jwks_url,
     clientIds: settings.approved_client_ids.join('\n'),
     revocation_ttl_seconds: settings.revocation_ttl_seconds,
-    replacementSecret: '',
   }
 }
 
@@ -95,7 +96,7 @@ export function ModelOAuthSection() {
   return <ModelOAuthForm settings={query.data} />
 }
 
-function ModelOAuthForm(props: { settings: Settings }) {
+function ModelOAuthForm(props: { settings: ModelOAuthSettings }) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const verification = useSecureVerification()
@@ -116,37 +117,16 @@ function ModelOAuthForm(props: { settings: Settings }) {
         .filter(Boolean),
       revocation_ttl_seconds: values.revocation_ttl_seconds,
     }
-    const secret = values.replacementSecret
-    const bytes = new TextEncoder().encode(secret)
-    if (
-      secret &&
-      (bytes.length < 32 || bytes.length > 512 || secret.trim() !== secret)
-    ) {
-      form.setError('replacementSecret', {
-        message: t(
-          'The webhook secret must be 32 to 512 bytes with no surrounding whitespace'
-        ),
-      })
-      return
-    }
     try {
-      const digest = secret
-        ? Array.from(
-            new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
-            (byte) => byte.toString(16).padStart(2, '0')
-          ).join('')
-        : undefined
       const proof = await verification.requestVerification({
         scope: 'admin.model_oauth.update',
-        context: { settings, webhook_secret_sha256: digest },
+        context: { settings },
       })
       if (!proof) return
 
-      const response = await api.patch<SettingsResponse>(
-        path,
-        { ...settings, webhook_secret: secret || undefined },
-        { headers: { 'X-Security-Proof': proof.proof_token } }
-      )
+      const response = await api.patch<SettingsResponse>(path, settings, {
+        headers: { 'X-Security-Proof': proof.proof_token },
+      })
       const saved = requireServerSuccess(response.data).data
       queryClient.setQueryData(queryKey, saved)
       form.reset(toFormValues(saved))
@@ -156,16 +136,18 @@ function ModelOAuthForm(props: { settings: Settings }) {
     }
   }
 
-  const webhook = new URL('/api/oauth/model/webhook', window.location.origin)
-    .href
+  const logoutUrl = new URL(
+    '/api/oauth/model/backchannel-logout',
+    window.location.origin
+  ).href
 
   return (
     <SettingsSection title={t('OAuth Model Access')}>
       <FormNavigationGuard when={isDirty && !isSubmitting} />
       <div className='flex items-center gap-2'>
-        <span>{t('Webhook URL')}</span>
-        <code className='min-w-0 break-all'>{webhook}</code>
-        <CopyButton value={webhook} />
+        <span>{t('Backchannel logout URL')}</span>
+        <code className='min-w-0 break-all'>{logoutUrl}</code>
+        <CopyButton value={logoutUrl} />
       </div>
       <Form {...form}>
         <SettingsForm onSubmit={form.handleSubmit(onSubmit)} autoComplete='off'>
@@ -277,31 +259,6 @@ function ModelOAuthForm(props: { settings: Settings }) {
                   {t(
                     'Set to the maximum access token lifetime plus 30 seconds'
                   )}
-                </FormDescription>
-                <FormMessage />
-              </FormItem>
-            )}
-          />
-          <FormField
-            control={form.control}
-            name='replacementSecret'
-            render={({ field }) => (
-              <FormItem>
-                <FormLabel>{t('New webhook secret')}</FormLabel>
-                <FormControl>
-                  <Input
-                    {...field}
-                    type='password'
-                    autoComplete='new-password'
-                    disabled={isSubmitting}
-                  />
-                </FormControl>
-                <FormDescription>
-                  {props.settings.webhook_secret_configured
-                    ? t('A secret is configured. Leave blank to keep it.')
-                    : t(
-                        'Set a webhook secret before enabling OAuth model access'
-                      )}
                 </FormDescription>
                 <FormMessage />
               </FormItem>

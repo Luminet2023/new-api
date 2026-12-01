@@ -69,7 +69,7 @@ export type VerificationOperation =
   | { scope: 'account.binding.unbind'; context: { provider_id: number } }
   | {
       scope: 'admin.model_oauth.update'
-      context: { settings: ModelOAuthSettings; webhook_secret_sha256?: string }
+      context: { settings: ModelOAuthSettings }
     }
   | { scope: 'admin.user.create'; context: { role: number } }
   | {

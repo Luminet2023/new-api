@@ -1,28 +1,19 @@
 package controller
 
 import (
-	"bytes"
-	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
-	"os"
+	"strings"
 	"testing"
-	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
-	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 func TestModelOAuthSystemKeyManagementAndReadIsolation(t *testing.T) {
@@ -150,72 +141,27 @@ func TestModelOAuthSettingsVerification(t *testing.T) {
 	assert.Contains(t, response.Body.String(), `"code":"SECURITY_PROOF_CONSUMED"`)
 }
 
-func TestModelOAuthWebhookRevokesOnlyTheSignedEventTarget(t *testing.T) {
-	db := setupTokenControllerTestDB(t)
-	require.NoError(t, db.AutoMigrate(&model.Option{}))
-	issuer := "https://issuer.example/realms/test"
-	secret := bytes.Repeat([]byte{42}, 32)
-	config := model.ModelOAuthConfig{ModelOAuthSettings: model.ModelOAuthSettings{
-		Enabled: true, Issuer: issuer, RevocationTTLSeconds: 330,
-	}, WebhookSecret: string(secret)}
-	data, err := common.Marshal(config)
-	require.NoError(t, err)
-	require.NoError(t, db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&model.Option{Key: model.ModelOAuthOptionKey, Value: string(data)}).Error)
-
-	addr := os.Getenv("TEST_MODEL_OAUTH_REDIS")
-	if addr == "" {
-		addr = miniredis.RunT(t).Addr()
-	}
-	client := redis.NewClient(&redis.Options{Addr: addr})
-	previousRedis, previousClient := common.RedisEnabled, common.RDB
-	common.RedisEnabled, common.RDB = true, client
-	t.Cleanup(func() {
-		common.RedisEnabled, common.RDB = previousRedis, previousClient
-		_ = client.Close()
-	})
-	ctx := context.Background()
-	require.NoError(t, client.Ping(ctx).Err())
-	// Isolate the test from repeat runs against a shared test instance.
-	id, err := common.GenerateRandomCharsKey(12)
-	require.NoError(t, err)
-	const actor = "admin-actor"
-	now := time.Now()
+func TestModelOAuthLogoutRequiresSingleFormToken(t *testing.T) {
+	const path = "/api/oauth/model/backchannel-logout"
 	router := gin.New()
-	router.POST("/api/oauth/model/webhook", ModelOAuthWebhook)
-	post := func(event gin.H, validSignature bool) int {
-		t.Helper()
-		event["time"], event["realmName"] = now.UnixMilli(), "test"
-		body, err := common.Marshal(event)
-		require.NoError(t, err)
-		mac := hmac.New(sha256.New, secret)
-		mac.Write(body)
-		signature := hex.EncodeToString(mac.Sum(nil))
-		if !validSignature {
-			body = append(body, '\n')
-		}
-		req := httptest.NewRequest(http.MethodPost, "/api/oauth/model/webhook", bytes.NewReader(body))
-		req.Header.Set("X-Keycloak-Signature", signature)
-		out := httptest.NewRecorder()
-		router.ServeHTTP(out, req)
-		return out.Code
-	}
-	logout := gin.H{"type": "access.LOGOUT", "authDetails": gin.H{"userId": "person", "sessionId": id}}
-	assert.Equal(t, http.StatusUnauthorized, post(logout, false))
-	require.NoError(t, model.CheckModelOAuthRevocation(ctx, issuer, "person", id, now.Unix()))
-	assert.Equal(t, http.StatusNoContent, post(logout, true))
-	assert.Equal(t, http.StatusNoContent, post(logout, true))
-	require.ErrorIs(t, model.CheckModelOAuthRevocation(ctx, issuer, "person", id, now.Unix()), model.ErrTokenInvalid)
-	require.NoError(t, model.CheckModelOAuthRevocation(ctx, issuer, "person", id+"-other", now.Unix()))
+	router.POST(path, ModelOAuthBackChannelLogout)
 
-	update := gin.H{
-		"type": "admin.USER-UPDATE", "resourcePath": "users/" + id,
-		"authDetails": gin.H{"userId": actor}, "representation": `{"enabled":true}`,
+	for _, test := range []struct {
+		name, url, body, contentType string
+		status                       int
+	}{
+		{"JSON is rejected", path, `{"logout_token":"value"}`, "application/json", http.StatusBadRequest},
+		{"query token is rejected", path + "?logout_token=value", "", "application/x-www-form-urlencoded", http.StatusBadRequest},
+		{"duplicate token is rejected", path, "logout_token=first&logout_token=second", "application/x-www-form-urlencoded", http.StatusBadRequest},
+		{"invalid form is rejected", path, "logout_token=%", "application/x-www-form-urlencoded", http.StatusBadRequest},
+		{"oversize body is rejected", path, "logout_token=" + strings.Repeat("a", 21<<10), "application/x-www-form-urlencoded", http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, test.url, strings.NewReader(test.body))
+			req.Header.Set("Content-Type", test.contentType)
+			out := httptest.NewRecorder()
+			router.ServeHTTP(out, req)
+			assert.Equal(t, test.status, out.Code)
+		})
 	}
-	assert.Equal(t, http.StatusNoContent, post(update, true))
-	require.NoError(t, model.CheckModelOAuthRevocation(ctx, issuer, id, "session", now.Unix()))
-	update["representation"] = `{"enabled":false}`
-	assert.Equal(t, http.StatusNoContent, post(update, true))
-	require.ErrorIs(t, model.CheckModelOAuthRevocation(ctx, issuer, id, "session", now.Unix()), model.ErrTokenInvalid)
-	require.NoError(t, model.CheckModelOAuthRevocation(ctx, issuer, actor, "session", now.Unix()))
-	require.NoError(t, model.CheckModelOAuthRevocation(ctx, issuer, id, "session", now.Unix()+1))
 }
