@@ -59,7 +59,14 @@ func tryModelOAuth(c *gin.Context, scope string, relay bool) (*model.Token, bool
 	message := i18n.MsgTokenInvalid
 	challenge := `Bearer error="invalid_token"`
 	code := types.ErrorCodeAccessDenied
+	var fields gin.H
 	switch {
+	case errors.Is(err, model.ErrModelOAuthBindingRequired):
+		status = http.StatusForbidden
+		message = i18n.MsgModelOAuthBindingRequired
+		code = "account_binding_required"
+		challenge = ""
+		fields = gin.H{"code": code}
 	case errors.Is(err, service.ErrModelOAuthScope):
 		status = http.StatusForbidden
 		message = i18n.MsgModelOAuthInsufficientScope
@@ -80,7 +87,7 @@ func tryModelOAuth(c *gin.Context, scope string, relay bool) (*model.Token, bool
 	if relay {
 		abortWithOpenAiMessage(c, status, i18n.T(c, message), code)
 	} else {
-		common.ApiErrorStatus(c, status, errors.New(i18n.T(c, message)))
+		common.ApiErrorStatus(c, status, errors.New(i18n.T(c, message)), fields)
 		c.Abort()
 	}
 	return nil, true
