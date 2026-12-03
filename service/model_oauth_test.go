@@ -2,10 +2,14 @@ package service
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"encoding/base64"
 	"maps"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -43,9 +47,9 @@ func TestModelOAuthAccessTokenAuthorization(t *testing.T) {
 	common.RedisEnabled, common.RDB = true, redisA
 	t.Cleanup(func() { common.RDB = previousRDB })
 
-	public, private, err := ed25519.GenerateKey(rand.Reader)
+	private, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	require.NoError(t, err)
-	secondPublic, secondPrivate, err := ed25519.GenerateKey(rand.Reader)
+	secondPrivate, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	require.NoError(t, err)
 	var discoveryRequests atomic.Int32
 	var publishRotation atomic.Bool
@@ -57,15 +61,9 @@ func TestModelOAuthAccessTokenAuthorization(t *testing.T) {
 			discoveryRequests.Add(1)
 			body = map[string]string{"issuer": issuer, "jwks_uri": strings.TrimSuffix(issuer, "/realms/test") + "/custom-certs"}
 		case "/custom-certs":
-			keys := []map[string]string{{
-				"kid": "first", "kty": "OKP", "use": "sig", "alg": "EdDSA", "crv": "Ed25519",
-				"x": base64.RawURLEncoding.EncodeToString(public),
-			}}
+			keys := []map[string]string{modelOAuthTestECJWK("first", "ES384", "P-384", &private.PublicKey)}
 			if publishRotation.Load() {
-				keys = append(keys, map[string]string{
-					"kid": "second", "kty": "OKP", "use": "sig", "alg": "EdDSA", "crv": "Ed25519",
-					"x": base64.RawURLEncoding.EncodeToString(secondPublic),
-				})
+				keys = append(keys, modelOAuthTestECJWK("second", "ES384", "P-384", &secondPrivate.PublicKey))
 			}
 			body = map[string]any{"keys": keys}
 		default:
@@ -104,9 +102,9 @@ func TestModelOAuthAccessTokenAuthorization(t *testing.T) {
 		"iat": now.Unix(), "exp": now.Add(time.Minute).Unix(),
 		"typ": "Bearer", "sid": "session-1", "scope": ModelOAuthReadScope,
 	}
-	signed := func(claims jwt.MapClaims, kid string, private ed25519.PrivateKey) string {
+	signed := func(claims jwt.MapClaims, kid string, private *ecdsa.PrivateKey) string {
 		t.Helper()
-		value := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims)
+		value := jwt.NewWithClaims(jwt.SigningMethodES384, claims)
 		value.Header["kid"] = kid
 		raw, err := value.SignedString(private)
 		require.NoError(t, err)
@@ -178,12 +176,17 @@ func TestModelOAuthAccessTokenAuthorization(t *testing.T) {
 	claims["scope"] = ModelOAuthReadScope + " " + ModelOAuthRequestScope
 	claims["iat"] = now.Add(-2 * time.Second).Unix()
 	publishRotation.Store(true)
+	rotated := signed(claims, "second", secondPrivate)
+	_, _, err = AuthenticateModelOAuth(ctx, config, rotated, ModelOAuthRequestScope)
+	require.ErrorIs(t, err, model.ErrTokenInvalid, "unknown kid does not bypass the JWKS refresh cooldown")
+	assert.EqualValues(t, 1, discoveryRequests.Load())
 	modelOAuthKeys.mu.Lock()
 	modelOAuthKeys.lastAttempt = now.Add(-time.Minute)
 	modelOAuthKeys.mu.Unlock()
-	rotated := signed(claims, "second", secondPrivate)
 	_, verified, err := AuthenticateModelOAuth(ctx, config, rotated, ModelOAuthRequestScope)
 	require.NoError(t, err)
+	_, _, err = AuthenticateModelOAuth(ctx, config, raw, ModelOAuthReadScope)
+	require.NoError(t, err, "rotation preserves the previously published key")
 	assert.EqualValues(t, 2, discoveryRequests.Load())
 
 	const logoutEvent = "http://schemas.openid.net/event/backchannel-logout"
@@ -192,9 +195,9 @@ func TestModelOAuthAccessTokenAuthorization(t *testing.T) {
 		"iat": now.Add(-time.Second).Unix(), "exp": now.Add(2 * time.Minute).Unix(), "jti": "event-1",
 		"events": map[string]any{logoutEvent: map[string]any{}},
 	}
-	signLogout := func(payload jwt.MapClaims, typ string, key ed25519.PrivateKey) string {
+	signLogout := func(payload jwt.MapClaims, typ string, key *ecdsa.PrivateKey) string {
 		t.Helper()
-		token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, payload)
+		token := jwt.NewWithClaims(jwt.SigningMethodES384, payload)
 		token.Header["kid"], token.Header["typ"] = "second", typ
 		raw, err := token.SignedString(key)
 		require.NoError(t, err)
@@ -284,4 +287,117 @@ func TestModelOAuthAccessTokenAuthorization(t *testing.T) {
 	require.ErrorIs(t, LogoutModelOAuthSession(ctx, config, logout), model.ErrModelOAuthRevocationUnavailable)
 	_, _, err = AuthenticateModelOAuth(ctx, config, signed(claims, "second", secondPrivate), ModelOAuthRequestScope)
 	require.ErrorIs(t, err, model.ErrModelOAuthRevocationUnavailable)
+}
+
+func modelOAuthTestECJWK(kid, alg, curve string, key *ecdsa.PublicKey) map[string]string {
+	size := (key.Curve.Params().BitSize + 7) / 8
+	return map[string]string{
+		"kid": kid, "kty": "EC", "use": "sig", "alg": alg, "crv": curve,
+		"x": base64.RawURLEncoding.EncodeToString(key.X.FillBytes(make([]byte, size))),
+		"y": base64.RawURLEncoding.EncodeToString(key.Y.FillBytes(make([]byte, size))),
+	}
+}
+
+func TestModelOAuthJWTSigningAlgorithms(t *testing.T) {
+	encode := base64.RawURLEncoding.EncodeToString
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 4096)
+	require.NoError(t, err)
+	es256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	es384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	require.NoError(t, err)
+	es512, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	require.NoError(t, err)
+	edPublic, edPrivate, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+
+	ec384 := modelOAuthTestECJWK("es384", "ES384", "P-384", &es384.PublicKey)
+	noAlgEC := maps.Clone(ec384)
+	noAlgEC["kid"] = "es384-inferred"
+	delete(noAlgEC, "alg")
+	wrongCurve := maps.Clone(ec384)
+	wrongCurve["kid"], wrongCurve["crv"] = "wrong-curve", "P-256"
+	shortX := maps.Clone(ec384)
+	shortX["kid"], shortX["x"] = "short-x", encode(make([]byte, 47))
+	offCurve := maps.Clone(ec384)
+	offCurve["kid"], offCurve["x"], offCurve["y"] = "off-curve", encode(make([]byte, 48)), encode(make([]byte, 48))
+	keys := []map[string]string{
+		ec384, noAlgEC, wrongCurve, shortX, offCurve,
+		modelOAuthTestECJWK("es256", "ES256", "P-256", &es256.PublicKey),
+		modelOAuthTestECJWK("es512", "ES512", "P-521", &es512.PublicKey),
+		{"kid": "eddsa", "kty": "OKP", "alg": "EdDSA", "crv": "Ed25519", "x": encode(edPublic)},
+	}
+	rsaJWK := map[string]string{
+		"kty": "RSA", "use": "sig", "n": encode(rsaKey.N.Bytes()), "e": encode(big.NewInt(int64(rsaKey.E)).Bytes()),
+	}
+	for _, alg := range []string{"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES384"} {
+		key := maps.Clone(rsaJWK)
+		key["kid"], key["alg"] = alg, alg
+		keys = append(keys, key)
+	}
+	rsaJWK["kid"] = "rsa-inferred"
+	keys = append(keys, rsaJWK)
+	body, err := common.Marshal(map[string]any{"keys": keys})
+	require.NoError(t, err)
+	var requests atomic.Int32
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(upstream.Close)
+	previousHTTP := modelOAuthMetadataClient
+	modelOAuthMetadataClient = upstream.Client()
+	t.Cleanup(func() { modelOAuthMetadataClient = previousHTTP })
+	config := model.ModelOAuthSettings{Issuer: upstream.URL + "/realms/test", JWKSURL: upstream.URL + "/certs"}
+	now := time.Now()
+	claims := jwt.MapClaims{
+		"iss": config.Issuer, "sub": "subject-1", "azp": "app", "typ": "Bearer",
+		"iat": now.Unix(), "exp": now.Add(time.Minute).Unix(),
+	}
+	shortSalt := *jwt.SigningMethodPS256
+	shortSalt.Options = &rsa.PSSOptions{SaltLength: 16}
+	for _, test := range []struct {
+		name, kid string
+		method    jwt.SigningMethod
+		private   any
+		valid     bool
+	}{
+		{"ES384 with P-384", "es384", jwt.SigningMethodES384, es384, true},
+		{"ES384 without JWK alg", "es384-inferred", jwt.SigningMethodES384, es384, true},
+		{"ES512 with P-521", "es512", jwt.SigningMethodES512, es512, true},
+		{"ES256 with P-256", "es256", jwt.SigningMethodES256, es256, true},
+		{"EdDSA with Ed25519", "eddsa", jwt.SigningMethodEdDSA, edPrivate, true},
+		{"RSA-4096 RS256 in the same JWKS", "RS256", jwt.SigningMethodRS256, rsaKey, true},
+		{"RSA without JWK alg defaults to RS256", "rsa-inferred", jwt.SigningMethodRS256, rsaKey, true},
+		{"RS384", "RS384", jwt.SigningMethodRS384, rsaKey, true},
+		{"RS512", "RS512", jwt.SigningMethodRS512, rsaKey, true},
+		{"PS256", "PS256", jwt.SigningMethodPS256, rsaKey, true},
+		{"PS384", "PS384", jwt.SigningMethodPS384, rsaKey, true},
+		{"PS512", "PS512", jwt.SigningMethodPS512, rsaKey, true},
+		{"PSS salt does not match hash size", "PS256", &shortSalt, rsaKey, false},
+		{"JWT alg conflicts with JWK alg", "RS256", jwt.SigningMethodRS384, rsaKey, false},
+		{"JWT alg cannot override inferred RSA alg", "rsa-inferred", jwt.SigningMethodPS256, rsaKey, false},
+		{"EC algorithm on RSA key", "ES384", jwt.SigningMethodES384, es384, false},
+		{"JWK alg conflicts with curve", "wrong-curve", jwt.SigningMethodES384, es384, false},
+		{"short coordinate", "short-x", jwt.SigningMethodES384, es384, false},
+		{"point not on curve", "off-curve", jwt.SigningMethodES384, es384, false},
+		{"none", "es384", jwt.SigningMethodNone, jwt.UnsafeAllowNoneSignatureType, false},
+		{"HS256", "RS256", jwt.SigningMethodHS256, []byte("test-only HMAC key"), false},
+		{"HS384", "RS256", jwt.SigningMethodHS384, []byte("test-only HMAC key"), false},
+		{"HS512", "RS256", jwt.SigningMethodHS512, []byte("test-only HMAC key"), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			token := jwt.NewWithClaims(test.method, claims)
+			token.Header["kid"] = test.kid
+			raw, err := token.SignedString(test.private)
+			require.NoError(t, err)
+			_, err = verifyModelOAuthJWT(context.Background(), config, raw)
+			if test.valid {
+				require.NoError(t, err)
+			} else {
+				assert.ErrorIs(t, err, model.ErrTokenInvalid)
+			}
+		})
+	}
+	assert.EqualValues(t, 1, requests.Load(), "invalid tokens do not cause repeated JWKS fetches")
 }

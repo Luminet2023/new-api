@@ -10,12 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/big"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -160,8 +162,27 @@ func VerifyModelOAuthBinding(ctx context.Context, raw, subject, clientID string,
 	return model.ModelOAuthIdentity{Issuer: claims.Issuer, Subject: subject, ProviderID: providerID}, nil
 }
 
+// Each JWK is pinned to one algorithm. When alg is omitted, infer that
+// algorithm only from the key type and curve, never from the JWT header.
+var modelOAuthAlgorithms = map[string]struct {
+	kty, crv string
+	curve    elliptic.Curve
+	infer    bool
+}{
+	"RS256": {"RSA", "", nil, true},
+	"RS384": {"RSA", "", nil, false},
+	"RS512": {"RSA", "", nil, false},
+	"PS256": {"RSA", "", nil, false},
+	"PS384": {"RSA", "", nil, false},
+	"PS512": {"RSA", "", nil, false},
+	"ES256": {"EC", "P-256", elliptic.P256(), true},
+	"ES384": {"EC", "P-384", elliptic.P384(), true},
+	"ES512": {"EC", "P-521", elliptic.P521(), true},
+	"EdDSA": {"OKP", "Ed25519", nil, true},
+}
+
 var modelOAuthJWTParser = jwt.NewParser(
-	jwt.WithValidMethods([]string{"RS256", "ES256", "EdDSA"}),
+	jwt.WithValidMethods(slices.Collect(maps.Keys(modelOAuthAlgorithms))),
 	jwt.WithExpirationRequired(), jwt.WithIssuedAt(), jwt.WithLeeway(modelOAuthClockSkew),
 	jwt.WithStrictDecoding(),
 )
@@ -222,9 +243,30 @@ func LogoutModelOAuthSession(ctx context.Context, config model.ModelOAuthSetting
 		claims.IssuedAt.Unix(), config.RevocationTTLSeconds)
 }
 
+type modelOAuthJWTRejection struct {
+	message    string
+	lastLogged atomic.Int64
+}
+
+func (reason *modelOAuthJWTRejection) Error() string { return reason.message }
+
+func (reason *modelOAuthJWTRejection) log() {
+	// Invalid tokens are untrusted input. Rate-limit each fixed diagnostic
+	// and never log the token or values from its headers or claims.
+	now, last := time.Now().Unix(), reason.lastLogged.Load()
+	if now-last >= 30 && reason.lastLogged.CompareAndSwap(last, now) {
+		common.SysError(common.LogText("Model OAuth JWT rejected: %s", reason.message))
+	}
+}
+
+var (
+	errModelOAuthAlgorithm    = &modelOAuthJWTRejection{message: "unsupported signing algorithm"}
+	errModelOAuthUnknownKID   = &modelOAuthJWTRejection{message: "kid not found in JWKS"}
+	errModelOAuthKeyAlgorithm = &modelOAuthJWTRejection{message: "algorithm does not match signing key"}
+)
+
 func parseModelOAuthJWT(ctx context.Context, config model.ModelOAuthSettings, raw string, claims jwt.Claims, tokenTypes ...string) error {
-	var keyErr error
-	_, err := modelOAuthJWTParser.ParseWithClaims(raw, claims, func(token *jwt.Token) (any, error) {
+	token, err := modelOAuthJWTParser.ParseWithClaims(raw, claims, func(token *jwt.Token) (any, error) {
 		kid, _ := token.Header["kid"].(string)
 		typ, _ := token.Header["typ"].(string)
 		if kid == "" || len(kid) > 256 || !slices.Contains(tokenTypes, typ) ||
@@ -233,11 +275,32 @@ func parseModelOAuthJWT(ctx context.Context, config model.ModelOAuthSettings, ra
 			return nil, model.ErrTokenInvalid
 		}
 		key, err := modelOAuthKeys.key(ctx, config, kid, token.Method.Alg())
-		keyErr = err
-		return key, err
+		if err != nil {
+			return nil, err
+		}
+		if method, ok := token.Method.(*jwt.SigningMethodRSAPSS); ok {
+			// RFC 7518 §3.5 requires a hash-sized salt. Disable the library's
+			// legacy auto-salt verification for this token without mutating the shared method.
+			strict := *method
+			strict.VerifyOptions = nil
+			token.Method = &strict
+		}
+		return key, nil
 	})
-	if errors.Is(keyErr, ErrModelOAuthUnavailable) {
-		return keyErr
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrModelOAuthUnavailable) {
+		return ErrModelOAuthUnavailable
+	}
+	var reason *modelOAuthJWTRejection
+	if errors.As(err, &reason) {
+		reason.log()
+	} else if token != nil {
+		alg, _ := token.Header["alg"].(string)
+		if _, supported := modelOAuthAlgorithms[alg]; alg != "" && !supported {
+			errModelOAuthAlgorithm.log()
+		}
 	}
 	return err
 }
@@ -337,28 +400,28 @@ func (cache *modelOAuthKeyCache) key(ctx context.Context, config model.ModelOAut
 		cache.issuer, cache.configured = config.Issuer, config.JWKSURL
 		cache.keys, cache.lastAttempt, cache.validUntil = nil, time.Time{}, time.Time{}
 	}
-	if stored, found := cache.keys[kid]; now.Before(cache.validUntil) && found {
-		if stored.alg == alg {
-			return stored.key, nil
+	stored, found := cache.keys[kid]
+	fresh := now.Before(cache.validUntil)
+	if !fresh || !found {
+		if now.Sub(cache.lastAttempt) >= 30*time.Second {
+			cache.lastAttempt = now
+			keys, err := loadModelOAuthKeys(ctx, config)
+			if err != nil {
+				return nil, ErrModelOAuthUnavailable
+			}
+			cache.keys, cache.validUntil = keys, now.Add(5*time.Minute)
+			stored, found = keys[kid]
+		} else if !fresh {
+			return nil, ErrModelOAuthUnavailable
 		}
-		return nil, model.ErrTokenInvalid
 	}
-	if now.Sub(cache.lastAttempt) < 30*time.Second {
-		if now.Before(cache.validUntil) {
-			return nil, model.ErrTokenInvalid
-		}
-		return nil, ErrModelOAuthUnavailable
+	if !found {
+		return nil, errModelOAuthUnknownKID
 	}
-	cache.lastAttempt = now
-	keys, err := loadModelOAuthKeys(ctx, config)
-	if err != nil {
-		return nil, ErrModelOAuthUnavailable
+	if stored.alg != alg {
+		return nil, errModelOAuthKeyAlgorithm
 	}
-	cache.keys, cache.validUntil = keys, now.Add(5*time.Minute)
-	if stored, found := keys[kid]; found && stored.alg == alg {
-		return stored.key, nil
-	}
-	return nil, model.ErrTokenInvalid
+	return stored.key, nil
 }
 
 var modelOAuthMetadataClient = func() *http.Client {
@@ -422,7 +485,8 @@ func loadModelOAuthKeys(ctx context.Context, config model.ModelOAuthSettings) (m
 	}
 	var jwks struct {
 		Keys []struct {
-			KID, Kty, Alg, Use, N, E, Crv, X, Y string
+			KID, Kty, Use, N, E, Crv, X, Y string
+			Alg                            common.RawMessage `json:"alg"`
 		} `json:"keys"`
 	}
 	if err = readModelOAuthMetadata(ctx, address, &jwks); err != nil {
@@ -434,9 +498,24 @@ func loadModelOAuthKeys(ctx context.Context, config model.ModelOAuthSettings) (m
 		if jwk.KID == "" || jwk.Use != "" && jwk.Use != "sig" {
 			continue
 		}
+		var alg string
+		if len(jwk.Alg) == 0 {
+			for name, rule := range modelOAuthAlgorithms {
+				if rule.infer && rule.kty == jwk.Kty && rule.crv == jwk.Crv {
+					alg = name
+					break
+				}
+			}
+		} else if err := common.Unmarshal(jwk.Alg, &alg); err != nil {
+			continue
+		}
+		rule, supported := modelOAuthAlgorithms[alg]
+		if !supported || rule.kty != jwk.Kty || rule.crv != jwk.Crv {
+			continue
+		}
 		var public any
-		switch {
-		case jwk.Alg == "RS256" && jwk.Kty == "RSA":
+		switch rule.kty {
+		case "RSA":
 			n, nErr := decode(jwk.N)
 			e, eErr := decode(jwk.E)
 			if nErr != nil || eErr != nil || len(n) > 1024 || len(e) > 4 {
@@ -447,30 +526,29 @@ func loadModelOAuthKeys(ctx context.Context, config model.ModelOAuthSettings) (m
 				continue
 			}
 			public = &rsa.PublicKey{N: modulus, E: int(exponent)}
-		case jwk.Alg == "ES256" && jwk.Kty == "EC" && jwk.Crv == "P-256":
+		case "EC":
 			x, xErr := decode(jwk.X)
 			y, yErr := decode(jwk.Y)
-			if xErr != nil || yErr != nil || len(x) != 32 || len(y) != 32 {
+			size := (rule.curve.Params().BitSize + 7) / 8
+			if xErr != nil || yErr != nil || len(x) != size || len(y) != size {
 				continue
 			}
-			point := &ecdsa.PublicKey{Curve: elliptic.P256(), X: new(big.Int).SetBytes(x), Y: new(big.Int).SetBytes(y)}
+			point := &ecdsa.PublicKey{Curve: rule.curve, X: new(big.Int).SetBytes(x), Y: new(big.Int).SetBytes(y)}
 			if !point.Curve.IsOnCurve(point.X, point.Y) {
 				continue
 			}
 			public = point
-		case jwk.Alg == "EdDSA" && jwk.Kty == "OKP" && jwk.Crv == "Ed25519":
+		case "OKP":
 			x, err := decode(jwk.X)
 			if err != nil || len(x) != ed25519.PublicKeySize {
 				continue
 			}
 			public = ed25519.PublicKey(x)
-		default:
-			continue
 		}
 		if _, duplicate := keys[jwk.KID]; duplicate {
 			return nil, errors.New("duplicate OAuth signing key ID")
 		}
-		keys[jwk.KID] = modelOAuthSigningKey{alg: jwk.Alg, key: public}
+		keys[jwk.KID] = modelOAuthSigningKey{alg: alg, key: public}
 	}
 	if len(keys) == 0 {
 		return nil, errors.New("OAuth issuer did not provide a supported signing key")
