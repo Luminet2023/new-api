@@ -12,6 +12,9 @@ func ConvertResponse(c *gin.Context, info *relaycommon.RelayInfo, target types.R
 	if result != nil {
 		info.RecordConversionDiagnostics(c, result.Diagnostics)
 	}
+	if err == nil && result != nil && target == types.RelayFormatClaude {
+		MaybeAttachClaudeSafeguards(c, info, result.Value)
+	}
 	return result, err
 }
 
@@ -19,6 +22,9 @@ func ConvertStreamResponse(c *gin.Context, info *relaycommon.RelayInfo, target t
 	result, err := relayconvert.ConvertStreamResponse(c, info, target, response)
 	if result != nil {
 		info.RecordConversionDiagnostics(c, result.Diagnostics)
+	}
+	if err == nil && result != nil && target == types.RelayFormatClaude {
+		MaybeAttachClaudeSafeguards(c, info, result.Value)
 	}
 	return result, err
 }

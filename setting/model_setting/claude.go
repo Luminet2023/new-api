@@ -21,6 +21,13 @@ type ClaudeSettings struct {
 	DefaultMaxTokens                      map[string]int                 `json:"default_max_tokens"`
 	ThinkingAdapterEnabled                bool                           `json:"thinking_adapter_enabled"`
 	ThinkingAdapterBudgetTokensPercentage float64                        `json:"thinking_adapter_budget_tokens_percentage"`
+	// SafeguardsClassifier* configure the gateway-side dangerous-tool-use
+	// review that keeps Claude Code auto mode working on channels whose
+	// upstream has no Anthropic safety classifier.
+	SafeguardsClassifierEnabled       bool   `json:"safeguards_classifier_enabled"`
+	SafeguardsClassifierChannelID     int    `json:"safeguards_classifier_channel_id"`
+	SafeguardsClassifierModel         string `json:"safeguards_classifier_model"`
+	SafeguardsClassifierTimeoutMillis int    `json:"safeguards_classifier_timeout_ms"`
 }
 
 // 默认配置
@@ -31,6 +38,7 @@ var defaultClaudeSettings = ClaudeSettings{
 		"default": 8192,
 	},
 	ThinkingAdapterBudgetTokensPercentage: 0.8,
+	SafeguardsClassifierTimeoutMillis:     15000,
 }
 
 // 全局实例

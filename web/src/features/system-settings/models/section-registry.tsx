@@ -101,6 +101,14 @@ const MODELS_SECTIONS = [
               settings['claude.thinking_adapter_enabled'],
             thinking_adapter_budget_tokens_percentage:
               settings['claude.thinking_adapter_budget_tokens_percentage'],
+            safeguards_classifier_enabled:
+              settings['claude.safeguards_classifier_enabled'],
+            safeguards_classifier_channel_id:
+              settings['claude.safeguards_classifier_channel_id'],
+            safeguards_classifier_model:
+              settings['claude.safeguards_classifier_model'],
+            safeguards_classifier_timeout_ms:
+              settings['claude.safeguards_classifier_timeout_ms'],
           },
         }}
       />

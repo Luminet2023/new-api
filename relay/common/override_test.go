@@ -2395,6 +2395,7 @@ func TestRemoveDisabledFieldsDefaultFiltering(t *testing.T) {
 		"service_tier":"flex",
 		"inference_geo":"eu",
 		"speed":"fast",
+		"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto"}}],
 		"cache_control":{"type":"ephemeral"},
 		"safety_identifier":"user-123",
 		"store":true,
@@ -2407,6 +2408,22 @@ func TestRemoveDisabledFieldsDefaultFiltering(t *testing.T) {
 		t.Fatalf("RemoveDisabledFields returned error: %v", err)
 	}
 	assertJSONEqual(t, `{"cache_control":{"type":"ephemeral"},"store":true}`, string(out))
+}
+
+func TestRemoveDisabledFieldsKeepsSafeguardsOnlyWhenChannelAllows(t *testing.T) {
+	input := `{"model":"claude-opus-5-5","safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto"}}]}`
+
+	out, err := RemoveDisabledFields([]byte(input), dto.ChannelOtherSettings{}, false)
+	if err != nil {
+		t.Fatalf("RemoveDisabledFields returned error: %v", err)
+	}
+	assertJSONEqual(t, `{"model":"claude-opus-5-5"}`, string(out))
+
+	out, err = RemoveDisabledFields([]byte(input), dto.ChannelOtherSettings{AllowSafeguards: true}, false)
+	if err != nil {
+		t.Fatalf("RemoveDisabledFields returned error: %v", err)
+	}
+	assertJSONEqual(t, input, string(out))
 }
 
 // Upstreams fill a schema's properties in their order, so removing a field

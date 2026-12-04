@@ -228,14 +228,57 @@ func TestSetupRequestHeaderForwardsEveryAnthropicBetaValue(t *testing.T) {
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 	c.Request.Header.Add("anthropic-beta", "fast-mode-2026-02-01")
 	c.Request.Header.Add("anthropic-beta", "thinking-binding-controls-2026-08-01")
+	c.Request.Header.Add("anthropic-beta", "dangerous-tool-use-2026-09-03")
 	info := &relaycommon.RelayInfo{
 		OriginModelName: "claude-opus-5-5",
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ApiKey:               "sk-test",
+			ChannelOtherSettings: dto.ChannelOtherSettings{AllowSafeguards: true},
+		},
+	}
+
+	header := http.Header{}
+	require.NoError(t, (&Adaptor{}).SetupRequestHeader(c, &header, info))
+	assert.Equal(t, []string{"fast-mode-2026-02-01,thinking-binding-controls-2026-08-01,dangerous-tool-use-2026-09-03"}, header.Values("anthropic-beta"))
+}
+
+func TestSetupRequestHeaderFiltersAutoModeBetaWithoutChannelOptIn(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Request.Header.Add("anthropic-beta", "fast-mode-2026-02-01")
+	c.Request.Header.Add("anthropic-beta", "dangerous-tool-use-2026-09-03")
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "deepseek-chat",
 		ChannelMeta:     &relaycommon.ChannelMeta{ApiKey: "sk-test"},
 	}
 
 	header := http.Header{}
 	require.NoError(t, (&Adaptor{}).SetupRequestHeader(c, &header, info))
-	assert.Equal(t, []string{"fast-mode-2026-02-01,thinking-binding-controls-2026-08-01"}, header.Values("anthropic-beta"))
+	assert.Equal(t, []string{"fast-mode-2026-02-01"}, header.Values("anthropic-beta"))
+}
+
+func TestConvertClaudeRequestForwardsSafeguards(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	var request dto.ClaudeRequest
+	require.NoError(t, common.UnmarshalJsonStr(`{"model":"claude-opus-5-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}],"safeguards":[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto"}}]}`, &request))
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "claude-opus-5-5",
+		Request:         &request,
+		ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: "claude-opus-5-5"},
+	}
+
+	out, err := (&Adaptor{}).ConvertClaudeRequest(c, info, &request)
+	require.NoError(t, err)
+	encoded, err := common.Marshal(out)
+	require.NoError(t, err)
+	var upstream struct {
+		Safeguards json.RawMessage `json:"safeguards"`
+	}
+	require.NoError(t, common.Unmarshal(encoded, &upstream))
+	assert.JSONEq(t, `[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto"}}]`, string(upstream.Safeguards))
 }
 
 func geminiToClaudeInfo() *relaycommon.RelayInfo {

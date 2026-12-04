@@ -140,6 +140,7 @@ export interface ChannelOtherSettings {
   allow_include_obfuscation?: boolean
   allow_inference_geo?: boolean
   allow_speed?: boolean
+  allow_safeguards?: boolean
   claude_beta_query?: boolean
   ollama_openai_chat?: boolean
   disable_task_polling_sleep?: boolean

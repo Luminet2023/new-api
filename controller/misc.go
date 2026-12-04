@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/console_setting"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 
@@ -128,6 +129,17 @@ func GetStatus(c *gin.Context) {
 		"log_max_range_days":          operation_setting.GetLogSetting().MaxRangeDays,
 		"quota_remind_enabled":        common.QuotaRemindEnabled,
 		"quota_remind_threshold":      common.QuotaRemindThreshold,
+	}
+
+	// Claude Code auto mode: "supported" means the gateway can review
+	// dangerous tool use itself and return verdicts through safeguard_results.
+	// Clients still learn per request; this flag is for dashboards and health
+	// checks and stays false until a classifier channel and model are set.
+	claudeSettings := model_setting.GetClaudeSettings()
+	data["claude_auto_mode"] = gin.H{
+		"supported": claudeSettings.SafeguardsClassifierEnabled &&
+			claudeSettings.SafeguardsClassifierChannelID != 0 &&
+			strings.TrimSpace(claudeSettings.SafeguardsClassifierModel) != "",
 	}
 
 	// 根据启用状态注入可选内容
