@@ -29,6 +29,8 @@ type ClaudeMediaMessage struct {
 	Signature    string               `json:"signature,omitempty"`
 	Delta        string               `json:"delta,omitempty"`
 	CacheControl json.RawMessage      `json:"cache_control,omitempty"`
+	// SafeguardResults rides on the delta of a streaming message_delta event.
+	SafeguardResults json.RawMessage `json:"safeguard_results,omitempty"`
 
 	// Text blocks and citations_delta events.
 	Citations json.RawMessage `json:"citations,omitempty"`
@@ -223,6 +225,44 @@ type ClaudeToolChoice struct {
 	Type                   string `json:"type"`
 	Name                   string `json:"name,omitempty"`
 	DisableParallelToolUse bool   `json:"disable_parallel_tool_use,omitempty"`
+}
+
+// ClaudeSafeguard is one entry of the client's safeguards array. Claude Code
+// sends {"type":"dangerous_tool_use","classifier_context":{...}} so the API can
+// review tool calls made in auto permission mode.
+type ClaudeSafeguard struct {
+	Type              string          `json:"type"`
+	ClassifierContext json.RawMessage `json:"classifier_context,omitempty"`
+}
+
+// ClaudeSafeguardContext is the subset of classifier_context a gateway reads
+// when it performs the review itself.
+type ClaudeSafeguardContext struct {
+	V              int    `json:"v,omitempty"`
+	PermissionMode string `json:"permission_mode,omitempty"`
+}
+
+// ClaudeSafeguardResult is one entry of the response's safeguard_results array.
+type ClaudeSafeguardResult struct {
+	Type   string                 `json:"type"`
+	Status *ClaudeSafeguardStatus `json:"status,omitempty"`
+}
+
+// ClaudeSafeguardStatus reports the whole review; type is "available" or
+// "unsupported". ToolUses is a pointer so an "available" review with no tool
+// calls still serializes as an empty object, while "unsupported" omits it.
+type ClaudeSafeguardStatus struct {
+	Type     string                             `json:"type"`
+	ToolUses *map[string]ClaudeSafeguardVerdict `json:"tool_uses,omitempty"`
+}
+
+// ClaudeSafeguardVerdict is one tool call's review outcome. type is
+// "evaluated" (outcome not_flagged or flagged) or "unavailable" (reason).
+type ClaudeSafeguardVerdict struct {
+	Type        string `json:"type"`
+	Outcome     string `json:"outcome,omitempty"`
+	Explanation string `json:"explanation,omitempty"`
+	Reason      string `json:"reason,omitempty"`
 }
 
 type ClaudeRequest struct {
@@ -626,6 +666,10 @@ type ClaudeResponse struct {
 	ContentBlock *ClaudeMediaMessage  `json:"content_block,omitempty"`
 	Delta        *ClaudeMediaMessage  `json:"delta,omitempty"`
 	Message      *ClaudeMediaMessage  `json:"message,omitempty"`
+	// SafeguardResults carries the server-side review of dangerous tool use on
+	// a non-streaming response; streaming responses put it on the delta of the
+	// final message_delta event instead.
+	SafeguardResults json.RawMessage `json:"safeguard_results,omitempty"`
 }
 
 // set index

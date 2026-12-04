@@ -248,6 +248,10 @@ type RelayInfo struct {
 	*ResponsesUsageInfo
 	*ChannelMeta
 	*TaskRelayInfo
+
+	// ClaudeSafeguards tracks the server-side review of dangerous tool use that
+	// Claude Code asked for in its safeguards field (auto permission mode).
+	ClaudeSafeguards *ClaudeSafeguardsState
 }
 
 // UpdateImageCount replaces the billable quantity without changing the frozen
@@ -498,6 +502,7 @@ func GenRelayInfoClaude(c *gin.Context, request dto.Request) *RelayInfo {
 	info.ClaudeConvertInfo = &ClaudeConvertInfo{
 		LastMessagesType: LastMessageTypeNone,
 	}
+	info.ClaudeSafeguards = ParseClaudeSafeguards(request)
 	info.IsClaudeBetaQuery = c.Query("beta") == "true"
 	return info
 }
@@ -1206,6 +1211,7 @@ func SetJSONMember(doc *ojson.Doc, parent, key string, value any) error {
 // service_tier: 服务层级字段，可能导致额外计费（OpenAI、Claude、Responses API 支持）
 // inference_geo: Claude 数据驻留推理区域字段（仅 Claude 支持，默认过滤）
 // speed: Claude 推理速度模式字段（仅 Claude 支持，默认过滤）
+// safeguards: Claude Code 自动模式的服务端工具调用审查字段（仅明确支持的上游可接收，默认过滤）
 // store: 数据存储授权字段，涉及用户隐私（仅 OpenAI、Responses API 支持，默认允许透传，禁用后可能导致 Codex 无法使用）
 // safety_identifier: 安全标识符，用于向 OpenAI 报告违规用户（仅 OpenAI 支持，涉及用户隐私）
 // stream_options.include_obfuscation: 响应流混淆控制字段（仅 OpenAI Responses API 支持）
@@ -1238,6 +1244,12 @@ func RemoveDisabledFields(jsonData []byte, channelOtherSettings dto.ChannelOther
 	// 默认移除 speed，除非明确允许（避免意外切换 Claude 推理速度模式）
 	if !channelOtherSettings.AllowSpeed {
 		disabled = append(disabled, "speed")
+	}
+
+	// 默认移除 safeguards，除非明确允许（Anthropic 兼容上游不一定实现该字段，
+	// 收到未知字段可能直接报错；支持的上游由管理员按渠道开启透传）
+	if !channelOtherSettings.AllowSafeguards {
+		disabled = append(disabled, "safeguards")
 	}
 
 	// 默认允许 store 透传，除非明确禁用（禁用可能影响 Codex 使用）
@@ -1276,6 +1288,7 @@ func hasRemovableDisabledField(jsonData []byte, channelOtherSettings dto.Channel
 		"service_tier",
 		"inference_geo",
 		"speed",
+		"safeguards",
 		"store",
 		"safety_identifier",
 		"stream_options.include_obfuscation",
@@ -1284,9 +1297,10 @@ func hasRemovableDisabledField(jsonData []byte, channelOtherSettings dto.Channel
 	return (!channelOtherSettings.AllowServiceTier && values[0].Exists()) ||
 		(!channelOtherSettings.AllowInferenceGeo && values[1].Exists()) ||
 		(!channelOtherSettings.AllowSpeed && values[2].Exists()) ||
-		(channelOtherSettings.DisableStore && values[3].Exists()) ||
-		(!channelOtherSettings.AllowSafetyIdentifier && values[4].Exists()) ||
-		(!channelOtherSettings.AllowIncludeObfuscation && values[5].Exists())
+		(!channelOtherSettings.AllowSafeguards && values[3].Exists()) ||
+		(channelOtherSettings.DisableStore && values[4].Exists()) ||
+		(!channelOtherSettings.AllowSafetyIdentifier && values[5].Exists()) ||
+		(!channelOtherSettings.AllowIncludeObfuscation && values[6].Exists())
 }
 
 // RemoveGeminiDisabledFields removes disabled fields from Gemini request JSON data

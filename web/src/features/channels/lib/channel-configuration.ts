@@ -82,6 +82,7 @@ const CONFIGURATION_BLOCKS = {
       'allow_include_obfuscation',
       'allow_inference_geo',
       'allow_speed',
+      'allow_safeguards',
       'claude_beta_query',
     ],
   },
@@ -190,6 +191,7 @@ export function getChannelConfigurationState(
           values.allow_include_obfuscation)) ||
       (claudePassthrough &&
         (values.allow_speed ||
+          values.allow_safeguards ||
           (values.type === 14 && values.claude_beta_query)))
     ),
     extraSettings: Boolean(

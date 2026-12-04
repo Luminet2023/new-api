@@ -351,6 +351,7 @@ const SENSITIVE_FORM_FIELDS = [
   'allow_include_obfuscation',
   'allow_inference_geo',
   'allow_speed',
+  'allow_safeguards',
   'claude_beta_query',
   'ollama_openai_chat',
   'disable_task_polling_sleep',
@@ -3256,6 +3257,32 @@ export function ChannelMutateDrawer({
                       <FormDescription>
                         {t(
                           'Pass through the speed field for Claude inference speed mode control'
+                        )}
+                      </FormDescription>
+                    </div>
+                    <FormControl>
+                      <Switch
+                        disabled={sensitiveLocked}
+                        checked={field.value}
+                        onCheckedChange={field.onChange}
+                      />
+                    </FormControl>
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
+                name='allow_safeguards'
+                render={({ field }) => (
+                  <FormItem className='flex items-center justify-between gap-3 px-4 py-3'>
+                    <div className='space-y-0.5'>
+                      <FormLabel className='text-sm'>
+                        {t('Allow safeguards passthrough')}
+                      </FormLabel>
+                      <FormDescription>
+                        {t(
+                          'Pass through the safeguards field and its beta header so the upstream runs the Claude Code auto mode tool-use review'
                         )}
                       </FormDescription>
                     </div>

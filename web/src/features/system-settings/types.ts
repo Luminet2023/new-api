@@ -243,6 +243,10 @@ export type ModelSettings = {
   'claude.default_max_tokens': string
   'claude.thinking_adapter_enabled': boolean
   'claude.thinking_adapter_budget_tokens_percentage': number
+  'claude.safeguards_classifier_enabled': boolean
+  'claude.safeguards_classifier_channel_id': number
+  'claude.safeguards_classifier_model': string
+  'claude.safeguards_classifier_timeout_ms': number
   'grok.violation_deduction_enabled': boolean
   'grok.violation_deduction_amount': number
   ModelPrice: string

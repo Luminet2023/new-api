@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -573,4 +574,63 @@ func TestClaudeThinkingTokensMapToOpenAIReasoningTokens(t *testing.T) {
 			assert.Equal(t, tc.want, usage.CompletionTokenDetails.ReasoningTokens)
 		}
 	})
+}
+
+func newClaudeSafeguardsInfo() *relaycommon.RelayInfo {
+	info := &relaycommon.RelayInfo{
+		RelayFormat: types.RelayFormatClaude,
+		ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "deepseek-chat"},
+	}
+	info.ClaudeSafeguards = relaycommon.ParseClaudeSafeguards(&dto.ClaudeRequest{
+		Safeguards: json.RawMessage(`[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto"}}]`),
+	})
+	return info
+}
+
+func TestHandleStreamResponseDataAttachesUnsupportedReviewWithoutClassifier(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := newClaudeSafeguardsInfo()
+	state := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+
+	require.Nil(t, HandleStreamResponseData(c, info, state, `{"type":"message_start","message":{"id":"msg_1","model":"deepseek-chat","usage":{"input_tokens":5,"output_tokens":0}}}`))
+	require.Nil(t, HandleStreamResponseData(c, info, state, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}}`))
+	require.Nil(t, HandleStreamResponseData(c, info, state, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}`))
+	require.Nil(t, HandleStreamResponseData(c, info, state, `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}`))
+
+	body := recorder.Body.String()
+	assert.Contains(t, body, `"safeguard_results":[{"type":"dangerous_tool_use","status":{"type":"unsupported"}}]`)
+	assert.Contains(t, body, `"stop_reason":"tool_use"`)
+}
+
+func TestHandleStreamResponseDataKeepsUpstreamReview(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := newClaudeSafeguardsInfo()
+	state := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+
+	require.Nil(t, HandleStreamResponseData(c, info, state, `{"type":"message_delta","delta":{"stop_reason":"tool_use","safeguard_results":[{"type":"dangerous_tool_use","status":{"type":"available","tool_uses":{"toolu_9":{"type":"evaluated","outcome":"not_flagged"}}}}]},"usage":{"output_tokens":12}}`))
+
+	body := recorder.Body.String()
+	assert.Contains(t, body, `"tool_uses":{"toolu_9":{"type":"evaluated","outcome":"not_flagged"}}`)
+	assert.NotContains(t, body, `"unsupported"`)
+}
+
+func TestHandleClaudeResponseDataAttachesReviewOnNonStreamResponse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := newClaudeSafeguardsInfo()
+	state := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+
+	data := `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}],"stop_reason":"tool_use","usage":{"input_tokens":10,"output_tokens":5}}`
+	require.Nil(t, HandleClaudeResponseData(c, info, state, nil, []byte(data)))
+
+	body := recorder.Body.String()
+	assert.Contains(t, body, `"safeguard_results":[{"type":"dangerous_tool_use","status":{"type":"unsupported"}}]`)
 }

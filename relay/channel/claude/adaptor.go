@@ -107,10 +107,34 @@ func CommonClaudeHeadersOperation(c *gin.Context, req *http.Header, info *relayc
 	// A client may send several anthropic-beta lines; the API reads one
 	// comma-separated list, so forward all of them.
 	anthropicBeta := strings.Join(c.Request.Header.Values("anthropic-beta"), ",")
+	// The auto mode review beta travels with the safeguards body field, and
+	// both are filtered together: an upstream that does not implement the
+	// review may reject the unknown beta value. Channels opt in per channel
+	// with allow_safeguards.
+	if info == nil || !info.ChannelOtherSettings.AllowSafeguards {
+		anthropicBeta = removeClaudeBetaTokens(anthropicBeta, "dangerous-tool-use")
+	}
 	if anthropicBeta != "" {
 		req.Set("anthropic-beta", anthropicBeta)
 	}
 	model_setting.GetClaudeSettings().WriteHeaders(info.OriginModelName, req)
+}
+
+// removeClaudeBetaTokens drops every token with the given prefix from a
+// comma-separated anthropic-beta value.
+func removeClaudeBetaTokens(value string, prefix string) string {
+	if value == "" {
+		return ""
+	}
+	kept := make([]string, 0, 4)
+	for token := range strings.SplitSeq(value, ",") {
+		token = strings.TrimSpace(token)
+		if token == "" || strings.HasPrefix(token, prefix) {
+			continue
+		}
+		kept = append(kept, token)
+	}
+	return strings.Join(kept, ",")
 }
 
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) error {
