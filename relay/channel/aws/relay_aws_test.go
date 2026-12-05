@@ -237,23 +237,27 @@ func TestBuildAwsRequestBodyPassThroughDropsRepeatedModelAndStream(t *testing.T)
 	assert.Equal(t, `{"max_tokens":8}`, string(body))
 }
 
-func TestDoAwsClientRequest_PreservesSafeguards(t *testing.T) {
+func TestDoAwsClientRequest_SafeguardsPassthrough(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	settings := model_setting.GetGlobalSettings()
 	originalPassthrough := settings.PassThroughRequestEnabled
 	settings.PassThroughRequestEnabled = false
 	t.Cleanup(func() { settings.PassThroughRequestEnabled = originalPassthrough })
 
-	const legacyBody = `{"anthropic_version":"bedrock-2023-05-31","anthropic_beta":["dangerous-tool-use-2026-09-03"],"messages":[{"role":"user","content":"hello"}],"max_tokens":512}`
+	const legacyBody = `{"anthropic_version":"bedrock-2023-05-31","anthropic_beta":["fast-mode-2026-02-01"],"messages":[{"role":"user","content":"hello"}],"max_tokens":512}`
+	const optedInBody = `{"anthropic_version":"bedrock-2023-05-31","anthropic_beta":["fast-mode-2026-02-01","dangerous-tool-use-2026-09-03"],"messages":[{"role":"user","content":"hello"}],"max_tokens":512}`
+	const safeguards = `[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto"}}]`
 	tests := []struct {
-		name       string
-		safeguards string
+		name            string
+		allowSafeguards bool
+		safeguards      string
 	}{
-		{name: "omitted"},
-		{name: "empty_array", safeguards: `[]`},
-		{name: "dangerous_tool_use", safeguards: `[{"type":"dangerous_tool_use","classifier_context":{"v":1,"permission_mode":"auto"}}]`},
+		{name: "disabled", safeguards: safeguards},
+		{name: "omitted", allowSafeguards: true},
+		{name: "empty_array", allowSafeguards: true, safeguards: `[]`},
+		{name: "dangerous_tool_use", allowSafeguards: true, safeguards: safeguards},
 		// Preserve invalid values so AWS can reject them instead of silently disabling the feature.
-		{name: "invalid_object", safeguards: `{"enabled":true,"policy":"strict","blocked_actions":["rm -rf","sudo"]}`},
+		{name: "invalid_object", allowSafeguards: true, safeguards: `{"enabled":true}`},
 	}
 	for _, tt := range tests {
 		for _, stream := range []bool{false, true} {
@@ -276,20 +280,23 @@ func TestDoAwsClientRequest_PreservesSafeguards(t *testing.T) {
 
 				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 				ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(raw))
-				ctx.Request.Header.Set("anthropic-beta", "dangerous-tool-use-2026-09-03")
+				ctx.Request.Header.Set("anthropic-beta", "fast-mode-2026-02-01,dangerous-tool-use-2026-09-03")
 				info := &relaycommon.RelayInfo{
 					OriginModelName: "claude-sonnet-5",
 					IsStream:        stream,
 					RelayFormat:     relaytypes.RelayFormatClaude,
 					ChannelMeta: &relaycommon.ChannelMeta{
-						ApiKey:            "access-key|secret-key|us-east-1",
-						UpstreamModelName: "global.anthropic.claude-sonnet-5",
+						ApiKey:               "access-key|secret-key|us-east-1",
+						UpstreamModelName:    "global.anthropic.claude-sonnet-5",
+						ChannelOtherSettings: dto.ChannelOtherSettings{AllowSafeguards: tt.allowSafeguards},
 					},
 				}
 				adaptor := &Adaptor{}
 				converted, err := adaptor.ConvertClaudeRequest(ctx, info, &request)
 				require.NoError(t, err)
 				raw, err = common.Marshal(converted)
+				require.NoError(t, err)
+				raw, err = relaycommon.RemoveDisabledFields(raw, info.ChannelOtherSettings, info.ChannelSetting.PassThroughBodyEnabled)
 				require.NoError(t, err)
 				_, err = doAwsClientRequest(ctx, info, adaptor, bytes.NewReader(raw))
 				require.NoError(t, err)
@@ -304,12 +311,16 @@ func TestDoAwsClientRequest_PreservesSafeguards(t *testing.T) {
 					require.True(t, ok)
 					outbound = sdkRequest.Body
 				}
+				if !tt.allowSafeguards {
+					assert.Equal(t, legacyBody, string(outbound))
+					return
+				}
 				if tt.safeguards == "" {
-					assert.Equal(t, legacyBody, string(outbound), "legacy requests must remain byte-for-byte unchanged")
+					assert.Equal(t, optedInBody, string(outbound))
 					return
 				}
 				var expected map[string]json.RawMessage
-				require.NoError(t, common.UnmarshalJsonStr(legacyBody, &expected))
+				require.NoError(t, common.UnmarshalJsonStr(optedInBody, &expected))
 				expected["safeguards"] = json.RawMessage(tt.safeguards)
 				want, err := common.Marshal(expected)
 				require.NoError(t, err)
